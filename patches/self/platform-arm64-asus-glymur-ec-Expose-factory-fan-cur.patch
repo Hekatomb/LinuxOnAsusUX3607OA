@@ -1,0 +1,251 @@
+From 8f7854f82114f33a6b78de35a0b618037cf9c2d4 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 10 Dec 2026 17:40:46 +0100
+Subject: [PATCH] platform: arm64: asus-glymur-ec: Expose factory fan curves
+ through debugfs
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/platform/arm64/Kconfig          |   1 +
+ drivers/platform/arm64/asus-glymur-ec.c | 175 ++++++++++++++++++++++++
+ 2 files changed, 176 insertions(+)
+
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+index 3f879410b311..a217da46b41f 100644
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -42,6 +42,7 @@ config EC_ASUS_GLYMUR
+ 	depends on PM
+ 	select NEW_LEDS
+ 	select LEDS_CLASS
++	select PLATFORM_PROFILE
+ 	help
+ 	  Say M or Y here to enable the EC driver for the Qualcomm Snapdragon-
+ 	  based ASUS Zenbook A16 (UX3607OA) and similar machines. It provides
+diff --git a/drivers/platform/arm64/asus-glymur-ec.c b/drivers/platform/arm64/asus-glymur-ec.c
+index 1e926f5a8388..34b5f625073c 100644
+--- a/drivers/platform/arm64/asus-glymur-ec.c
++++ b/drivers/platform/arm64/asus-glymur-ec.c
+@@ -27,6 +27,7 @@
+ #include <linux/lockdep.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/platform_profile.h>
+ #include <linux/pm.h>
+ #include <linux/seq_file.h>
+ #include <linux/types.h>
+@@ -55,6 +56,15 @@
+ #define ASUS_QCOM_EC_RAM_FAN_PROFILE	0x06ce
+ #define ASUS_QCOM_EC_RAM_FAN2_BANK	0x06f2
+ 
++#define ASUS_QCOM_EC_FAN_PROFILE_CMD	0x24
++
++/* ASUS OEM fan curve query on the primary I2C client. */
++#define ASUS_QCOM_EC_FAN_CURVE_CMD	0x51
++#define ASUS_QCOM_EC_FAN_CURVE_GET	0x01
++#define ASUS_QCOM_EC_FAN1_ID		0x00110024
++#define ASUS_QCOM_EC_FAN2_ID		0x00110025
++#define ASUS_QCOM_EC_FAN_CURVE_POINTS	8
++
+ #define ASUS_QCOM_EC_MODERN_STANDBY_CMD		0x23
+ #define ASUS_QCOM_EC_MODERN_STANDBY_ENTER	0x07
+ #define ASUS_QCOM_EC_MODERN_STANDBY_EXIT	0x08
+@@ -387,6 +397,69 @@ static int asus_ec_fan_state_show(struct seq_file *s, void *unused)
+ }
+ DEFINE_SHOW_ATTRIBUTE(asus_ec_fan_state);
+ 
++struct asus_ec_fan_curve_request {
++	u8 operation;
++	__le32 device_id;
++	u8 args[2 * ASUS_QCOM_EC_FAN_CURVE_POINTS];
++} __packed;
++
++struct asus_ec_fan_curve_response {
++	u8 temp[ASUS_QCOM_EC_FAN_CURVE_POINTS];
++	u8 speed[ASUS_QCOM_EC_FAN_CURVE_POINTS];
++} __packed;
++
++/*
++ * Operation 1 returns a factory curve, not the live custom curve.
++ * Use the zero-filled query arguments exercised in firmware emulation.
++ * Never send operation 0 (the curve setter) from this interface.
++ */
++static int asus_ec_read_factory_curve(struct asus_ec *ec, u32 id,
++				      struct asus_ec_fan_curve_response *curve)
++{
++	struct asus_ec_fan_curve_request req = {
++		.operation = ASUS_QCOM_EC_FAN_CURVE_GET,
++		.device_id = cpu_to_le32(id),
++	};
++	int ret;
++
++	lockdep_assert_held(&ec->lock);
++
++	ret = asus_qcom_ec_write(ec, ASUS_QCOM_EC_FAN_CURVE_CMD,
++				 (const u8 *)&req, sizeof(req));
++	if (ret < 0)
++		return ret;
++
++	return asus_qcom_ec_read(ec, ASUS_QCOM_EC_FAN_CURVE_CMD,
++				 (u8 *)curve, sizeof(*curve));
++}
++
++static int asus_ec_fan_factory_curve_show(struct seq_file *s, void *unused)
++{
++	struct asus_ec *ec = s->private;
++	struct asus_ec_fan_curve_response fan1, fan2;
++	unsigned int i;
++	int ret;
++
++	scoped_guard(mutex, &ec->lock) {
++		ret = asus_ec_read_factory_curve(ec, ASUS_QCOM_EC_FAN1_ID, &fan1);
++		if (ret < 0)
++			return ret;
++
++		ret = asus_ec_read_factory_curve(ec, ASUS_QCOM_EC_FAN2_ID, &fan2);
++		if (ret < 0)
++			return ret;
++	}
++
++	seq_puts(s, "factory query (zero-filled arguments; not active LUT)\n");
++	seq_puts(s, "point fan1_temp_C fan1_speed_raw fan2_temp_C fan2_speed_raw\n");
++	for (i = 0; i < ASUS_QCOM_EC_FAN_CURVE_POINTS; i++)
++		seq_printf(s, "%u %u %u %u %u\n", i + 1,
++			   fan1.temp[i], fan1.speed[i], fan2.temp[i], fan2.speed[i]);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(asus_ec_fan_factory_curve);
++
+ static void asus_ec_debugfs_remove(void *data)
+ {
+ 	debugfs_remove(data);
+@@ -407,6 +480,8 @@ static void asus_ec_debugfs_init(struct asus_ec *ec)
+ 		return;
+ 
+ 	debugfs_create_file("fan_state", 0400, dir, ec, &asus_ec_fan_state_fops);
++	debugfs_create_file("fan_factory_curve", 0400, dir, ec,
++			    &asus_ec_fan_factory_curve_fops);
+ }
+ 
+ static irqreturn_t asus_ec_irq(int irq, void *data)
+@@ -584,9 +659,103 @@ static const struct hwmon_chip_info asus_ec_hwmon_chip_info = {
+ 	.info	= asus_ec_hwmon_info,
+ };
+ 
++/*
++ * The profile read from EC RAM is not the command argument: ASUS swaps
++ * the quiet and performance values. Profile 3 is not selectable because
++ * it can request enabled zero-power SPEL limits.
++ */
++static int asus_ec_profile_probe(void *drvdata, unsigned long *choices)
++{
++	set_bit(PLATFORM_PROFILE_QUIET, choices);
++	set_bit(PLATFORM_PROFILE_BALANCED, choices);
++	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
++
++	return 0;
++}
++
++static int asus_ec_profile_get(struct device *dev,
++			       enum platform_profile_option *profile)
++{
++	struct asus_ec *ec = dev_get_drvdata(dev);
++	u16 mode;
++	int ret;
++
++	guard(mutex)(&ec->lock);
++
++	ret = asus_qcom_ec_read_ram(ec, ASUS_QCOM_EC_RAM_FAN_PROFILE, 1, &mode);
++	if (ret < 0)
++		return ret;
++
++	switch (mode) {
++	case 0:
++		*profile = PLATFORM_PROFILE_BALANCED;
++		break;
++	case 1:
++		*profile = PLATFORM_PROFILE_PERFORMANCE;
++		break;
++	case 2:
++		*profile = PLATFORM_PROFILE_QUIET;
++		break;
++	case 3:
++		*profile = PLATFORM_PROFILE_CUSTOM;
++		break;
++	default:
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int asus_ec_profile_set(struct device *dev,
++			       enum platform_profile_option profile)
++{
++	struct asus_ec *ec = dev_get_drvdata(dev);
++	u8 command, expected;
++	u16 mode;
++	int ret;
++
++	switch (profile) {
++	case PLATFORM_PROFILE_BALANCED:
++		command = 0;
++		expected = 0;
++		break;
++	case PLATFORM_PROFILE_PERFORMANCE:
++		command = 2;
++		expected = 1;
++		break;
++	case PLATFORM_PROFILE_QUIET:
++		command = 1;
++		expected = 2;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	guard(mutex)(&ec->lock);
++
++	/* Profile selection may also change EC-owned SPEL power limits. */
++	ret = i2c_smbus_write_byte_data(ec->client, ASUS_QCOM_EC_FAN_PROFILE_CMD,
++					command);
++	if (ret < 0)
++		return ret;
++
++	ret = asus_qcom_ec_read_ram(ec, ASUS_QCOM_EC_RAM_FAN_PROFILE, 1, &mode);
++	if (ret < 0)
++		return ret;
++
++	return mode == expected ? 0 : -EIO;
++}
++
++static const struct platform_profile_ops asus_ec_profile_ops = {
++	.probe = asus_ec_profile_probe,
++	.profile_get = asus_ec_profile_get,
++	.profile_set = asus_ec_profile_set,
++};
++
+ static int asus_glymur_ec_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
++	struct device *profile_dev;
+ 	u8 major, minor, patch;
+ 	struct asus_ec *ec;
+ 	int ret;
+@@ -643,6 +812,12 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 				     "Failed to register hwmon\n");
+ 	}
+ 
++	profile_dev = devm_platform_profile_register(dev, "asus-glymur-ec", ec,
++						     &asus_ec_profile_ops);
++	if (IS_ERR(profile_dev))
++		return dev_err_probe(dev, PTR_ERR(profile_dev),
++				     "Failed to register platform profile\n");
++
+ 	asus_ec_debugfs_init(ec);
+ 
+ 	return 0;
+-- 
+2.56.1
+
