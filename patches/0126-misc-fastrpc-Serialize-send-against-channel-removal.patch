@@ -1,0 +1,115 @@
+From fe02c7792bc96fa0f6e7bdfc120ea2e604261afb Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Sat, 12 Dec 2026 00:02:09 +0100
+Subject: [PATCH 126/337] misc: fastrpc: Serialize send against channel removal
+
+---
+ drivers/misc/fastrpc.c | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index ae4ffd5412ed..89c0d3498325 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -12,6 +12,7 @@
+ #include <linux/list.h>
+ #include <linux/miscdevice.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of_address.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -319,6 +320,8 @@ struct fastrpc_channel_ctx {
+ 	int vmcount;
+ 	struct qcom_scm_vmperm vmperms[FASTRPC_MAX_VMIDS];
+ 	struct rpmsg_device *rpdev;
++	/* Serializes endpoint use by send against channel removal. */
++	struct mutex send_lock;
+ 	struct fastrpc_session_ctx session[FASTRPC_MAX_SESSIONS];
+ 	spinlock_t lock;
+ 	struct idr ctx_idr;
+@@ -558,6 +561,7 @@ static void fastrpc_channel_ctx_free(struct kref *ref)
+ 	cctx = container_of(ref, struct fastrpc_channel_ctx, refcount);
+ 
+ 	idr_destroy(&cctx->ctx_idr);
++	mutex_destroy(&cctx->send_lock);
+ 	kfree(cctx);
+ }
+ 
+@@ -1389,11 +1393,15 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
+ 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
+ 
++	/* rpmsg_send() may sleep; keep the endpoint alive until it returns. */
++	mutex_lock(&cctx->send_lock);
++
+ 	/* Publish the DSP reference atomically with respect to channel removal. */
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	rpdev = cctx->rpdev;
+ 	if (!rpdev) {
+ 		spin_unlock_irqrestore(&cctx->lock, flags);
++		mutex_unlock(&cctx->send_lock);
+ 		return -EPIPE;
+ 	}
+ 	fastrpc_context_get(ctx);
+@@ -1405,6 +1413,8 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	if (ret && fastrpc_context_claim_dsp_ref(ctx))
+ 		fastrpc_context_put(ctx);
+ 
++	mutex_unlock(&cctx->send_lock);
++
+ 	return ret;
+ 
+ }
+@@ -1484,7 +1494,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 	if (!fl->sctx)
+ 		return -EINVAL;
+ 
+-	if (!fl->cctx->rpdev)
++	if (!READ_ONCE(fl->cctx->rpdev))
+ 		return -EPIPE;
+ 
+ 	if (handle == FASTRPC_INIT_HANDLE && !kernel) {
+@@ -2961,6 +2971,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+ 	INIT_LIST_HEAD(&data->users);
+ 	spin_lock_init(&data->lock);
++	mutex_init(&data->send_lock);
+ 	idr_init(&data->ctx_idr);
+ 	data->domain_id = domain_id;
+ 	data->rpdev = rpdev;
+@@ -3026,11 +3037,13 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	 * can hold a cctx reference. Drop only our reference instead of
+ 	 * freeing the context directly.
+ 	 */
++	mutex_lock(&data->send_lock);
+ 	spin_lock_irqsave(&data->lock, flags);
+-	data->rpdev = NULL;
++	WRITE_ONCE(data->rpdev, NULL);
+ 	list_for_each_entry(user, &data->users, user)
+ 		fastrpc_notify_users(user);
+ 	spin_unlock_irqrestore(&data->lock, flags);
++	mutex_unlock(&data->send_lock);
+ 
+ 
+ err_cb_init:
+@@ -3060,12 +3073,14 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
+ 	if (cctx->secure_fdevice)
+ 		misc_deregister(&cctx->secure_fdevice->miscdev);
+ 
+-	/* No invocations past this point */
++	/* Drain sends before the RPMsg core destroys the default endpoint. */
++	mutex_lock(&cctx->send_lock);
+ 	spin_lock_irqsave(&cctx->lock, flags);
+-	cctx->rpdev = NULL;
++	WRITE_ONCE(cctx->rpdev, NULL);
+ 	list_for_each_entry(user, &cctx->users, user)
+ 		fastrpc_notify_users(user);
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
++	mutex_unlock(&cctx->send_lock);
+ 
+ 	fastrpc_remote_heap_release(cctx, rpdev);
+ 
+-- 
+2.56.1
+

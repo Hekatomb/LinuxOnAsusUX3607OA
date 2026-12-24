@@ -1,0 +1,141 @@
+From 777507789458cb28c97acbbd09247f7db572d6ac Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 30 Nov 2026 08:59:22 +0100
+Subject: [PATCH 281/337] qcom: thunderbolt/USB4
+
+---
+ .../qcom/glymur-asus-zenbook-a14-ux3407na.dts | 31 +++++++++++++++++++
+ drivers/thunderbolt/ctl.c                     |  3 +-
+ drivers/thunderbolt/nhi.c                     |  5 ++-
+ drivers/thunderbolt/path.c                    | 10 ++++--
+ drivers/thunderbolt/tb.c                      |  1 +
+ 5 files changed, 45 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index d56a695e914c..d8a8ef9330fb 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -161,6 +161,13 @@ pmic_glink_hs_in: endpoint {
+ 				port@1 {
+ 					reg = <1>;
+ 
++					pmic_glink_usb4_in: endpoint {
++						remote-endpoint = <&usb4_0_mode_in>;
++					};
++				};
++				port@2 {
++					reg = <2>;
++
+ 					pmic_glink_ss_in: endpoint {
+ 						remote-endpoint = <&usb_0_qmpphy_out>;
+ 					};
+@@ -190,6 +197,14 @@ pmic_glink_hs_in1: endpoint {
+ 				port@1 {
+ 					reg = <1>;
+ 
++					pmic_glink_usb4_in1: endpoint {
++						remote-endpoint = <&usb4_1_mode_in>;
++					};
++				};
++
++				port@2 {
++					reg = <2>;
++
+ 					pmic_glink_ss_in1: endpoint {
+ 						remote-endpoint = <&usb_1_qmpphy_out>;
+ 					};
+@@ -1145,3 +1160,19 @@ &usb_mp_qmpphy1 {
+ 
+ 	status = "okay";
+ };
++
++&usb4_router0 {
++	status = "okay";
++};
++
++&usb4_0_mode_in {
++	remote-endpoint = <&pmic_glink_usb4_in>;
++};
++
++&usb4_router1 {
++        status = "okay";
++};
++
++&usb4_1_mode_in {
++        remote-endpoint = <&pmic_glink_usb4_in1>;
++};
+diff --git a/drivers/thunderbolt/ctl.c b/drivers/thunderbolt/ctl.c
+index 965988b18608..daed252883c9 100644
+--- a/drivers/thunderbolt/ctl.c
++++ b/drivers/thunderbolt/ctl.c
+@@ -756,9 +756,10 @@ void tb_ctl_stop(struct tb_ctl *ctl)
+ 	tb_ring_stop(ctl->rx);
+ 	tb_ring_stop(ctl->tx);
+ 
++	mutex_lock(&ctl->request_queue_lock);
+ 	if (!list_empty(&ctl->request_queue))
+ 		tb_ctl_WARN(ctl, "dangling request in request_queue\n");
+-	INIT_LIST_HEAD(&ctl->request_queue);
++	mutex_unlock(&ctl->request_queue_lock);
+ 	tb_ctl_dbg(ctl, "control channel stopped\n");
+ }
+ 
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+index a8faed870cba..d4d8fdbb3827 100644
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -1125,7 +1125,10 @@ irqreturn_t nhi_msi_thread(int irq, void *data)
+ 		if ((value & (1 << (bit % 32))) == 0)
+ 			continue;
+ 		if (type == 2) {
+-			dev_warn(nhi->dev, "RX overflow for ring %d\n", hop);
++			dev_warn_ratelimited(nhi->dev,
++				"RX overflow: hop=%d status=%#x mask=%#x allocated=%d\n",
++				hop, value, nhi->interrupt_mask[0],
++				!!nhi->rx_rings[hop]);
+ 			continue;
+ 		}
+ 		if (type == 0)
+diff --git a/drivers/thunderbolt/path.c b/drivers/thunderbolt/path.c
+index 05249eed3f64..0612ef1c5488 100644
+--- a/drivers/thunderbolt/path.c
++++ b/drivers/thunderbolt/path.c
+@@ -429,7 +429,11 @@ static int __tb_path_deactivate_hop(struct tb_port *port, int hop_index,
+ 
+ 		usleep_range(10, 20);
+ 	} while (ktime_before(ktime_get(), timeout));
+-
++	tb_port_warn(port,
++             "hop %d drain timeout: enable=%u pending=%u ifc=%u efc=%u credits=%u\n",
++             hop_index, hop.enable, hop.pending,
++             hop.ingress_fc, hop.egress_fc,
++             hop.initial_credits);
+ 	return -ETIMEDOUT;
+ }
+ 
+@@ -458,8 +462,8 @@ static void __tb_path_deactivate_hops(struct tb_path *path, int first_hop)
+ 					       path->clear_fc);
+ 		if (res && res != -ENODEV)
+ 			tb_port_warn(path->hops[i].in_port,
+-				     "hop deactivation failed for hop %d, index %d\n",
+-				     i, path->hops[i].in_hop_index);
++				     "hop deactivation failed for hop %d, index %d, ret=%d\n",
++				     i, path->hops[i].in_hop_index, res);
+ 	}
+ }
+ 
+diff --git a/drivers/thunderbolt/tb.c b/drivers/thunderbolt/tb.c
+index 9dd27849127a..72c64acbb389 100644
+--- a/drivers/thunderbolt/tb.c
++++ b/drivers/thunderbolt/tb.c
+@@ -3290,6 +3290,7 @@ static void tb_remove_work(struct work_struct *work)
+ 		tb_free_unplugged_xdomains(tb->root_switch);
+ 	}
+ 	mutex_unlock(&tb->lock);
++	tb_domain_unregister_unplugged_xdomains(tb);
+ }
+ 
+ static int tb_runtime_resume(struct tb *tb)
+-- 
+2.56.1
+

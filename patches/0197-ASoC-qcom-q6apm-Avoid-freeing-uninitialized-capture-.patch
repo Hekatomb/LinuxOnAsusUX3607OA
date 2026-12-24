@@ -1,0 +1,27 @@
+From 185e979c80e5374e0a7d4085772ee9bcb958abb5 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 20 Nov 2026 03:24:25 +0100
+Subject: [PATCH 197/337] ASoC: qcom: q6apm: Avoid freeing uninitialized
+ capture fragments
+
+---
+ sound/soc/qcom/qdsp6/q6apm-dai.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index 1bc58b72f419..4bc3a22b6149 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -664,7 +664,8 @@ static int q6apm_dai_close(struct snd_soc_component *component,
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+ 		mutex_lock(&prtd->capture_lock);
+-		prtd->state = Q6APM_STREAM_STOPPED;
++		if (prtd->state != Q6APM_STREAM_IDLE)
++			prtd->state = Q6APM_STREAM_STOPPED;
+ 		mutex_unlock(&prtd->capture_lock);
+ 		if (prtd->graph_started) {
+ 			q6apm_graph_stop(prtd->graph);
+-- 
+2.56.1
+

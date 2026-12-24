@@ -1,0 +1,26 @@
+From 82928fa7d9f345aea115340b3500805cf58511b6 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 20 Nov 2026 04:32:28 +0100
+Subject: [PATCH 151/337] Bluetooth: qca: Enable QCC2072 M.2 power sequencing
+ on ASUS Zenbook
+
+---
+ drivers/power/sequencing/pwrseq-pcie-m2.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/power/sequencing/pwrseq-pcie-m2.c b/drivers/power/sequencing/pwrseq-pcie-m2.c
+index a399c32b54a4..d1071560eec1 100644
+--- a/drivers/power/sequencing/pwrseq-pcie-m2.c
++++ b/drivers/power/sequencing/pwrseq-pcie-m2.c
+@@ -228,7 +228,7 @@ static const struct pci_device_id pwrseq_m2_pci_ids[] = {
+ 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_QCOM, 0x1107, PCI_VENDOR_ID_FOXCONN, 0xe0ee),
+ 		.driver_data = (kernel_ulong_t)"qcom,wcn7850-bt" },
+ 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_QCOM, 0x1112, PCI_VENDOR_ID_FOXCONN, 0xe14f),
+-	  .driver_data = (kernel_ulong_t)"qcom,wcn7850-bt" },
++	  .driver_data = (kernel_ulong_t)"qcom,qcc2072-bt" },
+ 	{ } /* Sentinel */
+ };
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,28 @@
+From 27e6a18ae79db855b27e7cc5eccee82918cfd936 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 30 Nov 2026 09:02:43 +0100
+Subject: [PATCH 067/337] arm64: dts: qcom: mahua: Remove unsupported PCIe5
+ thermal input
+
+---
+ arch/arm64/boot/dts/qcom/mahua.dtsi | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/mahua.dtsi b/arch/arm64/boot/dts/qcom/mahua.dtsi
+index 724e8e2a4668..107db11e970c 100644
+--- a/arch/arm64/boot/dts/qcom/mahua.dtsi
++++ b/arch/arm64/boot/dts/qcom/mahua.dtsi
+@@ -183,6 +183,10 @@ &pcie3b_port0 {
+ 	phys = <&pcie3b_phy>;
+ };
+ 
++&pcie5 {
++	/delete-property/ qcom,pcie-recalibration-thermal-zones;
++};
++
+ &pcie5_phy {
+ 	clocks = <&gcc GCC_PCIE_PHY_5_AUX_CLK>,
+ 		 <&gcc GCC_PCIE_5_CFG_AHB_CLK>,
+-- 
+2.56.1
+

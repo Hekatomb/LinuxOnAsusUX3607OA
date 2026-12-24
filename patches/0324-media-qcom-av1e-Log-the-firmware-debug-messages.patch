@@ -1,0 +1,368 @@
+From 76a651058bbc1d434fe0ee680def4d7e4a0ae95f Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:16:16 +0530
+Subject: [PATCH 324/337] media: qcom: av1e: Log the firmware debug messages
+
+The firmware writes its log to the DbgQ. Set the log level once SysInit
+is done, ERROR and FATAL unless the fw_log_level debugfs file asks for
+more, and the debug config written to fw_debug_config. Both are sent at
+each core boot.
+
+The IRQ thread drains the DbgQ after the MsgQ and on a firmware
+exception, the messages go to dev_dbg(): the firmware tags its routine
+traces as ERROR too. A failed boot drains it before the VPU is shut
+down.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/av1e/av1e_core.c  | 11 ++++++
+ drivers/media/platform/qcom/av1e/av1e_core.h  |  9 +++++
+ .../platform/qcom/av1e/av1e_hfi_command.c     | 30 ++++++++++++++
+ .../platform/qcom/av1e/av1e_hfi_command.h     |  2 +
+ .../platform/qcom/av1e/av1e_hfi_defines.h     | 22 +++++++++++
+ .../platform/qcom/av1e/av1e_hfi_packet.c      |  2 +
+ .../media/platform/qcom/av1e/av1e_hfi_queue.c | 10 ++++-
+ .../media/platform/qcom/av1e/av1e_hfi_queue.h |  1 +
+ .../platform/qcom/av1e/av1e_hfi_response.c    | 39 ++++++++++++++++++-
+ .../platform/qcom/av1e/av1e_hfi_response.h    |  1 +
+ drivers/media/platform/qcom/av1e/av1e_probe.c |  8 ++++
+ 11 files changed, 133 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.c b/drivers/media/platform/qcom/av1e/av1e_core.c
+index cb4ae834e643..a04885ad345e 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.c
++++ b/drivers/media/platform/qcom/av1e/av1e_core.c
+@@ -97,9 +97,20 @@ static int av1e_core_hwl_start(struct av1e_core *core, const struct firmware *fw
+ 	if (ret)
+ 		goto err_vpu_deinit;
+ 
++	ret = av1e_hfi_send_dbg_msg_level(core);
++	if (ret)
++		goto err_vpu_deinit;
++
++	if (core->fw_dbg_config) {
++		ret = av1e_hfi_send_dbg_config(core, core->fw_dbg_config);
++		if (ret)
++			goto err_vpu_deinit;
++	}
++
+ 	return 0;
+ 
+ err_vpu_deinit:
++	av1e_hfi_process_dbg_queue(core);
+ 	av1e_core_vpu_deinit(core);
+ 
+ 	return ret;
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+index 93fa80400a27..5deab9be9fd7 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.h
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -17,6 +17,7 @@
+ 
+ #include "av1e_hfi_defines.h"
+ 
++struct dentry;
+ struct dev_pm_domain_list;
+ struct device;
+ struct icc_bulk_data;
+@@ -82,6 +83,7 @@ struct av1e_hfi_queue_info {
+  *	av1e_hfi_queue.c.
+  * @cmd_scratch: CmdQ packet build buffer.
+  * @msg_scratch: MsgQ read buffer.
++ * @dbg_scratch: DbgQ read buffer.
+  */
+ struct av1e_hfi_data {
+ 	struct av1e_hfi_queue_info queue_info;
+@@ -93,6 +95,7 @@ struct av1e_hfi_data {
+ 	struct av1e_hfi_buf sync_buffer;
+ 	u8 *cmd_scratch;
+ 	u8 *msg_scratch;
++	u8 *dbg_scratch;
+ 	u32 curr_header_id;
+ 	u32 curr_packet_id;
+ };
+@@ -190,6 +193,9 @@ struct av1e_soc_data {
+  * @hwl_state: SysInit progress.
+  * @irq_events: AV1E_IRQ_EVT_* bits set by the hard IRQ handler and consumed
+  *	by the IRQ thread.
++ * @fw_dbg_msg_mask_req/@fw_dbg_config: requested firmware log level mask,
++ *	firmware debug config. Set through debugfs, sent at each core boot.
++ * @debugfs: the "av1e" debugfs directory.
+  * @m2m_dev: shared by all encoder instances, the VPU runs one job at a time.
+  * @sess_lock: protects @sessions and every session state. Taken by the
+  *	IRQ thread, which never takes @lock.
+@@ -232,6 +238,9 @@ struct av1e_core {
+ 	struct av1e_codec_caps caps;
+ 	struct av1e_vpu_info vpu_info;
+ 	unsigned long irq_events;
++	u32 fw_dbg_msg_mask_req;
++	u32 fw_dbg_config;
++	struct dentry *debugfs;
+ 	struct v4l2_m2m_dev *m2m_dev;
+ 	spinlock_t sess_lock;		/* @sessions, session states */
+ 	struct list_head sessions;
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_command.c b/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
+index 58a714b3dbaa..f6dba09def60 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
+@@ -70,6 +70,36 @@ int av1e_hfi_send_sys_init(struct av1e_core *core)
+ 	return 0;
+ }
+ 
++#define AV1E_HFI_DEBUG_LOG_ALL		(HFI_DEBUG_LOG_ERROR | HFI_DEBUG_LOG_FATAL | \
++					 HFI_DEBUG_LOG_PERF | HFI_DEBUG_LOG_HIGH | \
++					 HFI_DEBUG_LOG_MEDIUM | HFI_DEBUG_LOG_LOW)
++
++/*
++ * Send the firmware log level mask (fw_dbg_msg_mask_req, set through debugfs),
++ * ERROR and FATAL when it has no known level. No host interrupt is raised
++ * here, the firmware picks the packet up together with the next command that
++ * rings the doorbell.
++ */
++int av1e_hfi_send_dbg_msg_level(struct av1e_core *core)
++{
++	u32 dbg_msg_mask;
++
++	lockdep_assert_held(&core->lock);
++
++	dbg_msg_mask = core->fw_dbg_msg_mask_req & AV1E_HFI_DEBUG_LOG_ALL;
++	if (!dbg_msg_mask)
++		dbg_msg_mask = HFI_DEBUG_LOG_ERROR | HFI_DEBUG_LOG_FATAL;
++
++	return av1e_hfi_send_cmd_prop(core, HFI_PROP_DEBUG_LOG_LEVEL, dbg_msg_mask, 0);
++}
++
++int av1e_hfi_send_dbg_config(struct av1e_core *core, u32 dbg_config)
++{
++	lockdep_assert_held(&core->lock);
++
++	return av1e_hfi_send_cmd_prop(core, HFI_PROP_DEBUG_CONFIG, dbg_config, 0);
++}
++
+ int av1e_hfi_send_multi_payload(struct av1e_core *core, u32 cmd_prop, const void *payload,
+ 				u32 sess_id)
+ {
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_command.h b/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
+index 517da38dffab..5230fa10ed3d 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
+@@ -18,5 +18,7 @@ int av1e_hfi_send_cmd_buffer(struct av1e_core *core, u32 buf_type, bool secure,
+ int av1e_hfi_send_start_fence(struct av1e_core *core, u32 fence_id);
+ int av1e_hfi_send_close_fence(struct av1e_core *core, u32 fence_id, u32 sync_id, u32 sync_flags);
+ int av1e_hfi_send_sys_init(struct av1e_core *core);
++int av1e_hfi_send_dbg_msg_level(struct av1e_core *core);
++int av1e_hfi_send_dbg_config(struct av1e_core *core, u32 dbg_config);
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+index b950648fa5da..cd63b4086054 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+@@ -91,6 +91,21 @@
+ #define HFI_VIDEO_ARCH_LX				0x1
+ #define HFI_VIDEO_ARCH_DX				0x2
+ 
++#define HFI_PROP_DEBUG_CONFIG				0x0300000a
++#define HFI_DEBUG_CONFIG_DEFAULT			0x00000000
++#define HFI_DEBUG_CONFIG_CLRDBGQ			0x00000001
++#define HFI_DEBUG_CONFIG_WFI				0x00000002
++#define HFI_DEBUG_CONFIG_ARM9WD				0x00000004
++
++#define HFI_PROP_DEBUG_LOG_LEVEL			0x0300000b
++#define HFI_DEBUG_LOG_NONE				0x00000000
++#define HFI_DEBUG_LOG_ERROR				0x00000001
++#define HFI_DEBUG_LOG_FATAL				0x00000002
++#define HFI_DEBUG_LOG_PERF				0x00000004
++#define HFI_DEBUG_LOG_HIGH				0x00000008
++#define HFI_DEBUG_LOG_MEDIUM				0x00000010
++#define HFI_DEBUG_LOG_LOW				0x00000020
++
+ #define HFI_CODEC_DECODE_AVC				1
+ #define HFI_CODEC_ENCODE_AVC				2
+ #define HFI_CODEC_DECODE_HEVC				3
+@@ -221,6 +236,13 @@ struct av1e_hfi_buffer {
+ 	u32 reserved[5];
+ };
+ 
++/* struct hfi_debug_header */
++struct av1e_hfi_debug_header {
++	u32 size;
++	u32 debug_level;
++	u32 reserved[2];
++};
++
+ /* HFI_CMD_START_ACTIVE_FENCE_PACKET */
+ struct av1e_hfi_cmd_start_active_fence {
+ 	u32 size;
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+index 5ac48efcc42f..75a47e5f8b31 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+@@ -92,6 +92,8 @@ int av1e_hfi_build_cmd_prop(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_
+ 	case HFI_CMD_STOP:
+ 		host_flags = HFI_HOST_FLAGS_RESPONSE_REQUIRED;
+ 		break;
++	case HFI_PROP_DEBUG_CONFIG:
++	case HFI_PROP_DEBUG_LOG_LEVEL:
+ 	case HFI_PROP_DX_ARCH_VERSION:
+ 	case HFI_PROP_PROFILE:
+ 	case HFI_PROP_LEVEL:
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
+index e25265e26178..2735203ffc18 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
+@@ -169,6 +169,11 @@ int av1e_hfi_msgq_read(struct av1e_core *core, void *buf, u32 buf_size, u32 *rea
+ 	return av1e_hfi_iface_read(core, AV1E_IFACEQ_MSGQ, buf, buf_size, read_len);
+ }
+ 
++int av1e_hfi_dbgq_read(struct av1e_core *core, void *buf, u32 buf_size, u32 *read_len)
++{
++	return av1e_hfi_iface_read(core, AV1E_IFACEQ_DBGQ, buf, buf_size, read_len);
++}
++
+ /* Free bytes in the CmdQ, as av1e_hfi_queue_try_write() counts them */
+ u32 av1e_hfi_cmdq_space(struct av1e_core *core)
+ {
+@@ -232,7 +237,8 @@ int av1e_hfi_queues_allocate(struct av1e_core *core)
+ 
+ 	hfi->cmd_scratch = kzalloc(AV1E_HFI_SCRATCH_SIZE, GFP_KERNEL);
+ 	hfi->msg_scratch = kzalloc(AV1E_HFI_SCRATCH_SIZE, GFP_KERNEL);
+-	if (!hfi->cmd_scratch || !hfi->msg_scratch) {
++	hfi->dbg_scratch = kzalloc(AV1E_HFI_SCRATCH_SIZE, GFP_KERNEL);
++	if (!hfi->cmd_scratch || !hfi->msg_scratch || !hfi->dbg_scratch) {
+ 		av1e_hfi_queues_deallocate(core);
+ 		return -ENOMEM;
+ 	}
+@@ -298,8 +304,10 @@ void av1e_hfi_queues_deallocate(struct av1e_core *core)
+ 
+ 	kfree(hfi->cmd_scratch);
+ 	kfree(hfi->msg_scratch);
++	kfree(hfi->dbg_scratch);
+ 	hfi->cmd_scratch = NULL;
+ 	hfi->msg_scratch = NULL;
++	hfi->dbg_scratch = NULL;
+ 
+ 	if (hfi->alloc_kva)
+ 		dma_free_attrs(core->dev, hfi->alloc_size, hfi->alloc_kva,
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_queue.h b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.h
+index fcc926f34b6b..dae7da42e424 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_queue.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.h
+@@ -12,6 +12,7 @@ int av1e_hfi_queues_allocate(struct av1e_core *core);
+ void av1e_hfi_queues_init(struct av1e_core *core);
+ void av1e_hfi_queues_deallocate(struct av1e_core *core);
+ int av1e_hfi_msgq_read(struct av1e_core *core, void *buf, u32 buf_size, u32 *read_len);
++int av1e_hfi_dbgq_read(struct av1e_core *core, void *buf, u32 buf_size, u32 *read_len);
+ u32 av1e_hfi_cmdq_space(struct av1e_core *core);
+ int av1e_hfi_cmdq_write(struct av1e_core *core, const void *pkt);
+ 
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_response.c b/drivers/media/platform/qcom/av1e/av1e_hfi_response.c
+index ff0581fa321e..359e267ac1e5 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_response.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_response.c
+@@ -124,6 +124,40 @@ int av1e_hfi_handle_sys_init_resp(struct av1e_core *core)
+ 	return err;
+ }
+ 
++/* Drain the firmware debug queue into the kernel log */
++int av1e_hfi_process_dbg_queue(struct av1e_core *core)
++{
++	struct av1e_hfi_debug_header *hdr = (void *)core->hfi.dbg_scratch;
++	char *dbg_data = (char *)core->hfi.dbg_scratch;
++	u32 read_len;
++	int ret;
++
++	/* Until the queue is empty, a failed boot may have logged before the level is set */
++	for (;;) {
++		/* One byte is kept for the NUL */
++		ret = av1e_hfi_dbgq_read(core, hdr, AV1E_HFI_SCRATCH_SIZE - 1, &read_len);
++		if (ret == -ENODATA)
++			return 0;
++		if (ret) {
++			dev_err_ratelimited(core->dev, "DbgQ read failed %d\n", ret);
++			return ret;
++		}
++
++		if (read_len < sizeof(*hdr)) {
++			dev_err_ratelimited(core->dev, "debug packet too short %u\n", read_len);
++			continue;
++		}
++
++		/* Null terminate at the length that was checked, not at hdr->size */
++		dbg_data[read_len] = '\0';
++
++		dev_dbg(core->dev, "FW_MSG:<0x%x:0x%x>: %s\n", read_len, hdr->debug_level,
++			dbg_data + sizeof(*hdr));
++	}
++
++	return 0;
++}
++
+ /* Drain the MsgQ and dispatch each packet */
+ void av1e_hfi_process_msg_queue(struct av1e_core *core)
+ {
+@@ -182,12 +216,15 @@ irqreturn_t av1e_hfi_isr_handler(int irq, void *data)
+ {
+ 	struct av1e_core *core = data;
+ 
+-	if (test_and_clear_bit(AV1E_IRQ_EVT_EXCEPTION, &core->irq_events))
++	if (test_and_clear_bit(AV1E_IRQ_EVT_EXCEPTION, &core->irq_events)) {
+ 		av1e_vpu_handle_sfr(core);
++		av1e_hfi_process_dbg_queue(core);
++	}
+ 
+ 	if (test_and_clear_bit(AV1E_IRQ_EVT_CMD_DONE, &core->irq_events)) {
+ 		av1e_session_process_fence(core);
+ 		av1e_hfi_process_msg_queue(core);
++		av1e_hfi_process_dbg_queue(core);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_response.h b/drivers/media/platform/qcom/av1e/av1e_hfi_response.h
+index a18db340f408..bce77e676b0a 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_response.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_response.h
+@@ -11,6 +11,7 @@
+ struct av1e_core;
+ 
+ int av1e_hfi_handle_sys_init_resp(struct av1e_core *core);
++int av1e_hfi_process_dbg_queue(struct av1e_core *core);
+ void av1e_hfi_process_msg_queue(struct av1e_core *core);
+ irqreturn_t av1e_hfi_isr(int irq, void *data);
+ irqreturn_t av1e_hfi_isr_handler(int irq, void *data);
+diff --git a/drivers/media/platform/qcom/av1e/av1e_probe.c b/drivers/media/platform/qcom/av1e/av1e_probe.c
+index 00a70426f9db..b7ad007b56fe 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_probe.c
++++ b/drivers/media/platform/qcom/av1e/av1e_probe.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/interconnect.h>
+@@ -211,6 +212,8 @@ static void av1e_remove(struct platform_device *pdev)
+ 	if (!core)
+ 		return;
+ 
++	debugfs_remove_recursive(core->debugfs);
++
+ 	/* No new open or ioctl, files already open only get to close */
+ 	video_unregister_device(core->vdev_enc);
+ 
+@@ -317,6 +320,11 @@ static int av1e_probe(struct platform_device *pdev)
+ 	/* From here on the core is freed by the last v4l2_device_put() */
+ 	core->v4l2_dev.release = av1e_v4l2_release;
+ 
++	/* HFI_DEBUG_LOG_* and HFI_DEBUG_CONFIG_* masks, sent at the next core boot */
++	core->debugfs = debugfs_create_dir("av1e", NULL);
++	debugfs_create_x32("fw_log_level", 0600, core->debugfs, &core->fw_dbg_msg_mask_req);
++	debugfs_create_x32("fw_debug_config", 0600, core->debugfs, &core->fw_dbg_config);
++
+ 	return 0;
+ 
+ err_m2m_release:
+-- 
+2.56.1
+

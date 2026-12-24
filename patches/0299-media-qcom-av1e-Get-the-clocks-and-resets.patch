@@ -1,0 +1,151 @@
+From c6e5c24d5df24b21fdba7ef59bc146edd8e55ca6 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:15:51 +0530
+Subject: [PATCH 299/337] media: qcom: av1e: Get the clocks and resets
+
+Take the clocks and the block resets named in the binding at probe.
+A DT that misses one of them now fails probe instead of failing later
+when the block is powered on.
+
+The clock and reset names are fixed by the binding, so they are tables
+in the driver.
+
+The clocks and resets are not used yet; they are enabled and pulsed by
+the power on sequence, which comes later in the series.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/av1e/av1e_core.h  | 13 ++++
+ drivers/media/platform/qcom/av1e/av1e_probe.c | 64 +++++++++++++++++++
+ 2 files changed, 77 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+index a19088a09a2f..9c8d44b2b6a9 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.h
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -6,8 +6,16 @@
+ #ifndef __AV1E_CORE_H__
+ #define __AV1E_CORE_H__
+ 
++#include <linux/reset.h>
++
+ struct device;
+ 
++/* Clocks, named in av1e_clk_names[] */
++#define AV1E_NUM_CLKS				10
++
++/* Block resets, named in av1e_reset_names[] */
++#define AV1E_NUM_RESETS				5
++
+ /*
+  * struct av1e_core - AV1E core
+  *
+@@ -15,12 +23,17 @@ struct device;
+  * @ubwc_base: UBWC_RD block (DT "ubwc-rd", wrapper offset 0x40000)
+  * @ps_base: Wave6 PS block (DT "ps", wrapper offset 0x100000). The register
+  *	offsets are all relative to the wrapper.
++ * @clock_tbl/@clk_count: clocks named in av1e_clk_names[]
++ * @resets: block resets named in av1e_reset_names[]
+  */
+ struct av1e_core {
+ 	struct device *dev;
+ 	void __iomem *reg_base;
+ 	void __iomem *ubwc_base;
+ 	void __iomem *ps_base;
++	struct clk_bulk_data *clock_tbl;
++	u32 clk_count;
++	struct reset_control_bulk_data *resets;
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/av1e/av1e_probe.c b/drivers/media/platform/qcom/av1e/av1e_probe.c
+index b1cf075431fe..6f6803dd2e1b 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_probe.c
++++ b/drivers/media/platform/qcom/av1e/av1e_probe.c
+@@ -3,12 +3,68 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/reset.h>
+ 
+ #include "av1e_core.h"
+ 
++/* Names from qcom,glymur-av1e.yaml, enabled in this order */
++static const char * const av1e_clk_names[AV1E_NUM_CLKS] = {
++	"axi",
++	"qmip-ahb",
++	"iface",
++	"core",
++	"core-axi",
++	"noc-xo",
++	"gdsc-noc-ahb",
++	"noc-core-axi",
++	"noc-ahb",
++	"core-apb",
++};
++
++static int av1e_init_clocks(struct av1e_core *core)
++{
++	u32 i;
++
++	core->clock_tbl = devm_kcalloc(core->dev, AV1E_NUM_CLKS, sizeof(*core->clock_tbl),
++				       GFP_KERNEL);
++	if (!core->clock_tbl)
++		return -ENOMEM;
++
++	for (i = 0; i < AV1E_NUM_CLKS; i++)
++		core->clock_tbl[i].id = av1e_clk_names[i];
++	core->clk_count = AV1E_NUM_CLKS;
++
++	return devm_clk_bulk_get(core->dev, AV1E_NUM_CLKS, core->clock_tbl);
++}
++
++static const char * const av1e_reset_names[AV1E_NUM_RESETS] = {
++	"core",
++	"core-axi",
++	"gdsc-noc-ahb",
++	"noc-core-axi",
++	"noc-xo",
++};
++
++static int av1e_init_resets(struct av1e_core *core)
++{
++	u32 i;
++
++	core->resets = devm_kcalloc(core->dev, AV1E_NUM_RESETS, sizeof(*core->resets),
++				    GFP_KERNEL);
++	if (!core->resets)
++		return -ENOMEM;
++
++	for (i = 0; i < AV1E_NUM_RESETS; i++)
++		core->resets[i].id = av1e_reset_names[i];
++
++	return devm_reset_control_bulk_get_exclusive(core->dev, AV1E_NUM_RESETS,
++						     core->resets);
++}
++
+ /*
+  * Glymur DT splits the wrapper around the AV1ECC block at 0x20000:
+  * "top-noc", "ubwc-rd" and "ps".
+@@ -43,6 +99,14 @@ static int av1e_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = av1e_init_clocks(core);
++	if (ret)
++		return ret;
++
++	ret = av1e_init_resets(core);
++	if (ret)
++		return ret;
++
+ 	platform_set_drvdata(pdev, core);
+ 
+ 	return 0;
+-- 
+2.56.1
+

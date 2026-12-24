@@ -1,0 +1,27 @@
+From aff541677295cab32e41d068a46061a0333d5188 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 27 Nov 2026 15:03:30 +0100
+Subject: [PATCH 274/337] thunderbolt: qcom: Distinguish USB4 mode from
+ DisplayPort alternate mode
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/thunderbolt/qcom.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/thunderbolt/qcom.c b/drivers/thunderbolt/qcom.c
+index 71cf4f297267..aaa68a6e4d6a 100644
+--- a/drivers/thunderbolt/qcom.c
++++ b/drivers/thunderbolt/qcom.c
+@@ -1775,7 +1775,7 @@ static int qcom_usb4_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *
+ 			req.active_cable = true;
+ 			req.cable_legacy_tbt3 = true;
+ 		}
+-	} else if (state->mode == TYPEC_MODE_USB4) {
++	} else if (!state->alt && state->mode == TYPEC_MODE_USB4) {
+ 		req.phy_submode = PHY_SUBMODE_USB4;
+ 
+ 		usb4_data = state->data;
+-- 
+2.56.1
+

@@ -1,0 +1,63 @@
+From 7ee2bd075930ed5404da36aa624c018df1fb60f5 Mon Sep 17 00:00:00 2001
+From: Bartosz Golaszewski <bartosz.golaszewski@oss.qualcomm.com>
+Date: Wed, 9 Dec 2026 16:08:36 +0100
+Subject: [PATCH 100/337] crypto: qce - Cancel work on device detach
+
+The workqueue is setup in probe() but never cancelled on error or in
+remove(). Set up a devres action to clean it up. It must run before the
+mutex, the DMA channels and buffers are released as the work uses all of
+them. Disable the work before terminating the DMA transfers so that a
+late DMA callback can't queue it again.
+
+Fixes: eb7986e5e14d ("crypto: qce - convert tasklet to workqueue")
+Closes: https://sashiko.dev/#/patchset/20260427-qcom-qce-cmd-descr-v16-0-945fd1cafbbc%40oss.qualcomm.com?part=7
+Reviewed-by: Manivannan Sadhasivam <mani@kernel.org>
+Signed-off-by: Bartosz Golaszewski <bartosz.golaszewski@oss.qualcomm.com>
+Tested-by: Alexandru Marc Serdeliuc <serdeliuk@yahoo.com> # ASUS Zenbook
+---
+ drivers/crypto/qce/core.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/crypto/qce/core.c b/drivers/crypto/qce/core.c
+index a009c791417b..8c1c1753a687 100644
+--- a/drivers/crypto/qce/core.c
++++ b/drivers/crypto/qce/core.c
+@@ -190,6 +190,19 @@ static int qce_check_version(struct qce_device *qce)
+ 	return 0;
+ }
+ 
++static void qce_quiesce(void *data)
++{
++	struct qce_device *qce = data;
++
++	/*
++	 * Disable the work first so that DMA callbacks running until the
++	 * channels are terminated can't queue it again.
++	 */
++	disable_work_sync(&qce->done_work);
++	dmaengine_terminate_sync(qce->dma.txchan);
++	dmaengine_terminate_sync(qce->dma.rxchan);
++}
++
+ static int qce_crypto_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -253,7 +266,15 @@ static int qce_crypto_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Must run before the mutex, the DMA channels and buffers are released
++	 * as the work uses all of them.
++	 */
+ 	INIT_WORK(&qce->done_work, qce_req_done_work);
++	ret = devm_add_action_or_reset(dev, qce_quiesce, qce);
++	if (ret)
++		return ret;
++
+ 	crypto_init_queue(&qce->queue, QCE_QUEUE_LENGTH);
+ 
+ 	qce->async_req_enqueue = qce_async_request_enqueue;
+-- 
+2.56.1
+

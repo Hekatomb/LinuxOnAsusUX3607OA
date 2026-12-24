@@ -1,0 +1,60 @@
+From dbca03a60e795476ad79afd5363fc3e7860418ab Mon Sep 17 00:00:00 2001
+From: Qiang Yu <qiang.yu@oss.qualcomm.com>
+Date: Wed, 4 Nov 2026 01:08:01 -0800
+Subject: [PATCH 069/337] phy: qcom: qmp-pcie: Add vdda-refgen supplies for
+ Glymur
+
+The refgen providing reference voltage for PCIe QMP PHY on Glymur requires
+two power supplies independent from the PHY's core and qref rails. Add
+support for vdda-refgen0p9 and vdda-refgen1p2 supplies with a dedicated
+glymur_qmp_phy_vreg_l list.
+
+Update both Gen5x4 and Gen4x2 configurations to use the new supply list.
+
+Reviewed-by: Manivannan Sadhasivam <manivannan.sadhasivam@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Signed-off-by: Qiang Yu <qiang.yu@oss.qualcomm.com>
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-pcie.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+index 85c04c506743..e01791ab9267 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+@@ -4106,6 +4106,10 @@ static const char * const sm8550_qmp_phy_vreg_l[] = {
+ 	"vdda-phy", "vdda-pll", "vdda-qref",
+ };
+ 
++static const char * const glymur_qmp_phy_vreg_l[] = {
++	"vdda-phy", "vdda-pll", "vdda-refgen0p9", "vdda-refgen1p2",
++};
++
+ /* list of resets */
+ static const char * const ipq8074_pciephy_reset_l[] = {
+ 	"phy", "common",
+@@ -5555,8 +5559,8 @@ static const struct qmp_phy_cfg glymur_qmp_gen5x4_pciephy_cfg = {
+ 
+ 	.reset_list		= sdm845_pciephy_reset_l,
+ 	.num_resets		= ARRAY_SIZE(sdm845_pciephy_reset_l),
+-	.vreg_list		= qmp_phy_vreg_l,
+-	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
++	.vreg_list		= glymur_qmp_phy_vreg_l,
++	.num_vregs		= ARRAY_SIZE(glymur_qmp_phy_vreg_l),
+ 
+ 	.regs			= pciephy_v8_50_regs_layout,
+ 
+@@ -5571,8 +5575,8 @@ static const struct qmp_phy_cfg glymur_qmp_gen4x2_pciephy_cfg = {
+ 
+ 	.reset_list		= sdm845_pciephy_reset_l,
+ 	.num_resets		= ARRAY_SIZE(sdm845_pciephy_reset_l),
+-	.vreg_list		= qmp_phy_vreg_l,
+-	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
++	.vreg_list		= glymur_qmp_phy_vreg_l,
++	.num_vregs		= ARRAY_SIZE(glymur_qmp_phy_vreg_l),
+ 
+ 	.regs			= pciephy_v8_regs_layout,
+ 
+-- 
+2.56.1
+

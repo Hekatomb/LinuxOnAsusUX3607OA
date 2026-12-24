@@ -1,0 +1,342 @@
+From 99e4d5e1084fceb8693acbab22fb44610381a586 Mon Sep 17 00:00:00 2001
+From: Gopi Chandra Sekhar Reddy Kanala <gopi.kanala@oss.qualcomm.com>
+Date: Sat, 5 Dec 2026 21:29:08 +0530
+Subject: [PATCH 234/337] ASoC: codecs: wcd9378-sdca: enable MBHC jack-detect
+ (GE 35) interrupt
+
+The mechanical MBHC comparator (ANA_MBHC_MECH L_DET_EN) was never
+armed, so physical headset insertion/removal never raised the GE 35
+Detected Mode (SDCA_4) interrupt. It can't simply be added to the
+static init_table: arming it before the ASoC machine driver registers
+the jack causes a continuous SDCA_4 storm that blocks the deferred
+sound-card probe.
+
+Implement wcd9378_sdca_set_jack(): arms the comparator (pullup
+current, ANA_MBHC_MECH, debounce, ANA_MBHC_ELECT, RCO_EN) once the
+jack is being registered, using the new sdca_class_ops .set_jack
+hook. Implement wcd9378_sdca_post_jack_irq_process(): toggles
+ANA_MBHC_MECH's DET_TYP bit after every GE 35 interrupt, via the new
+.post_jack_irq_process hook, so the shared comparator still catches
+the next opposite-direction transition.
+
+Also fix MBHC_CTRL DEVICE_DET's ACCESSORY_TYPE[2:0] field, which
+selects what Detected_Mode/Selected_Mode the HW FSM reports on
+insertion. The init table wrote value 1, forcing Jack_Unknown: this
+only updates Detected_Mode and leaves Selected_Mode untouched, so
+sdca_jack_process()'s Jack_Unknown-substitution path ended up
+reporting a stale Selected_Mode=0 (Safe_Mode) on every insertion
+instead of the real accessory type. Write the reset default of 3
+(Headset) instead, so Selected_Mode updates directly and insertion
+reports the correct terminal type.
+
+Also fix the GE 35 Selected_Mode range table's handling of Safe_Mode
+(mode 0, Unplugged): per the SDCA spec, Safe_Mode is not a Terminal
+Type at all, so range_ge35_mode_data previously carried a fabricated
+"Unplugged -> HPH" alias row purely to satisfy sdca_asoc.c's
+probe-time DAPM route builder, which hard-fails probe if any static
+GE mode has no matching range entry. Remove that row, and leave GE 35
+mode 0's SU 45 selector control disconnected (val = 0x0) in
+ge35_mode0_controls instead -- entity_parse_su_device() skips building
+a route for a disconnected (val == 0) selector control entirely, so no
+range entry is required for mode 0 any more, and ge_count_routes()
+applies the same filter so the route array stays correctly sized.
+sdca_jack_report() then reports Safe_Mode correctly for free, via
+sdca_range_search()'s natural "no match -> type 0" return, with no
+driver-side alias needed. It also drops a duplicate item from the
+Selected_Mode enum, which already carries "Jack Unplugged" (value 0)
+unconditionally ahead of the range-derived entries.
+
+Servicing that interrupt needs DP0_INT.SDCA_CASCADE to deassert, and
+on this part it does not. SDCA defines the bit as the read-only output
+of an OR over the post-mask SDCA interrupt status bits, with no clear
+path of its own, so the bus driver deliberately does not write it, see
+commit b3a6809e623c ("soundwire: bus: don't clear SDCA_CASCADE bit").
+
+A WCD9378 does not behave that way: the bit latches. Measured on a
+jack insert, with both reads issued back to back on the same bus with
+nothing in between, all four SCP_SDCA_INT1-4 registers read 0x00 while
+DP0_INT still read 0x08:
+
+  wcd9378: mbhc: SDCA_INT pre 08000000 mask 10000000 post 00000000 DP0 0x8
+
+Left asserted the cascade holds SCP_INT1.PORT_0 set, so the peripheral
+never leaves ALERT. sdw_handle_slave_alerts() ORs sdca_cascade into
+its loop condition, which a stuck bit keeps true on its own, and every
+jack event ends in:
+
+  sdw:3:0217:0110:00:3 Reached MAX_RETRY on alert read
+
+Clear the bit from the peripheral's own .interrupt_callback(). That
+callback runs after handle_nested_irq() has serviced the cascaded SDCA
+sources and before the bus re-reads DP0_INT for its end-of-iteration
+check, which makes it the one place the write is both safe and
+effective, and it leaves the bus driver untouched: its spec behaviour
+stays intact for every other SDCA peripheral.
+
+The init-table write of DP0_INT is dropped as well: the bit re-latches
+at runtime, so acking it once at probe does nothing.
+
+With this in place the jack flow completes and no MAX_RETRY is
+reported.
+
+Signed-off-by: Gopi Chandra Sekhar Reddy Kanala <gopi.kanala@oss.qualcomm.com>
+---
+ sound/soc/codecs/wcd9378-sdca.c | 155 +++++++++++++++++++++++++++-----
+ sound/soc/codecs/wcd9378-sdca.h |   2 +
+ sound/soc/codecs/wcd9378-sdw.c  |   3 +-
+ 3 files changed, 137 insertions(+), 23 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd9378-sdca.c b/sound/soc/codecs/wcd9378-sdca.c
+index 356688ab84a6..67e4cf32d948 100644
+--- a/sound/soc/codecs/wcd9378-sdca.c
++++ b/sound/soc/codecs/wcd9378-sdca.c
+@@ -101,15 +101,11 @@ static u32 range_su_sel_data[] = { 0x0, 0x1 };
+ static u32 range_pde_req_ps_data[] = { 0x0, 0x3 };
+ 
+ /*
+- * GE 35 SelectedMode -> terminal type.
+- *
+- * Tambora MBHC only handles mechanical detection; ADC HP/HS
+- * discrimination is not implemented, so modes 0 (Unplugged) and 1
+- * (Unknown) are aliased to Headphone (mode 4) to keep the DAPM path
+- * alive. Mode 2 (Line-out) is not fitted on this board.
++ * GE 35 SelectedMode -> terminal type.  Mode 1 (Unknown) is aliased to
++ * Headphone as this part only does mechanical detection.  Mode 0
++ * (Unplugged) has no terminal type and is omitted.
+  */
+ static u32 range_ge35_mode_data[] = {
+-	0x0, 0x6c0,	/* Unplugged -> HPH (alias) */
+ 	0x1, 0x6c0,	/* Unknown -> HPH (alias) */
+ 	0x3, 0x6d0,	/* Headset */
+ 	0x4, 0x6c0,	/* Headphone */
+@@ -436,13 +432,9 @@ static struct sdca_control entity_pde47_controls[] = {
+ static struct sdca_entity *entity_ot43_sources[] = { &wcd9378_sdca_entities[QSJ_IT41] };
+ static struct sdca_entity *entity_ot45_sources[] = { &wcd9378_sdca_entities[QSJ_IT41] };
+ 
+-/*
+- * GE 35 mode -> SU selector. Modes 0/1 alias to Headphone (see
+- * range_ge35_mode_data). SU 45 = source 1 (XU 42) for HPH paths,
+- * SU 43 = source 1 (XU 42) for Headset.
+- */
++/* GE 35 mode -> SU selector.  Mode 0 (Unplugged) leaves SU 45 disconnected. */
+ static struct sdca_ge_control ge35_mode0_controls[] = {
+-	{ .id = 0x8, .sel = 0x1, .cn = 0x0, .val = 0x1 },
++	{ .id = 0x8, .sel = 0x1, .cn = 0x0, .val = 0x0 },
+ };
+ 
+ static struct sdca_ge_control ge35_mode1_controls[] = {
+@@ -469,7 +461,7 @@ static struct sdca_control entity_ge35_controls[] = {
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
+ 	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+-	  .range = { .cols = 0x2, .rows = 0x4, .data = range_ge35_mode_data },
++	  .range = { .cols = 0x2, .rows = 0x3, .data = range_ge35_mode_data },
+ 	  .has_reset = true, .reset = 0,
+ 	  .label = SDCA_CTL_SELECTED_MODE_NAME },
+ 	{ .sel = 0x2, .mode = SDCA_ACCESS_MODE_RO, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
+@@ -868,8 +860,7 @@ static struct sdca_init_write wcd9378_sdca_init_table[] = {
+ 	{ .addr = 0x401804f2, .val = 0x80 }, /* DRE_DLY_VAL SWR_HPHL(0) */
+ 	{ .addr = 0x401804f2, .val = 0x00 }, /* DRE_DLY_VAL SWR_HPHR(0) */
+ 	{ .addr = 0x40180501, .val = 0x01 }, /* SEQR_CTRL SYS_USAGE_CTRL */
+-	/* Arms MBHC: jack insertion asserts SDCA_4 (GE_DETECTED_MODE). */
+-	{ .addr = 0x40180601, .val = 0x01 }, /* MBHC_CTRL DEVICE_DET */
++	{ .addr = 0x40180601, .val = 0x03 }, /* MBHC_CTRL DEVICE_DET */
+ 	{ .addr = 0x40180414, .val = 0x00 }, /* CDC_COMP_CTL_0 */
+ 	{ .addr = 0x401804f2, .val = 0x88 }, /* DRE_DLY_VAL */
+ 	{ .addr = 0x40180517, .val = 0x07 }, /* SEQR_CTRL HPH_UP_T7 */
+@@ -881,16 +872,11 @@ static struct sdca_init_write wcd9378_sdca_init_table[] = {
+ 	{ .addr = 0x40c80008, .val = 0x01 }, /* SMP_JACK_CTRL FUNC_ACT (RESET_FUNCTION_NOW) */
+ 	{ .addr = 0x40c00008, .val = 0x02 }, /* SMP_JACK_CTRL CMT_GRP_MASK */
+ 	{ .addr = 0x40c80000, .val = 0xff }, /* SMP_JACK_CTRL FUNC_STAT */
+-	{ .addr = 0x00000000, .val = 0x08 }, /* clear DP0 INT status SDCA_CASCADE */
+ 	{ .addr = 0x00000041, .val = 0x08 }, /* SCP_INT_STATUS_MASK_1 PORT_0_CASCADE_3 */
+ 	/* Only SDCA_4 unmasked; protection IRQs stay masked. */
+ 	{ .addr = 0x0000005c, .val = 0x10 }, /* INTMASK_1 SDCA_4 (GE_DETECTED_MODE) */
+ 	{ .addr = 0x4018016a, .val = 0x00 }, /* CP_DTOP_CTRL_14 */
+ 	{ .addr = 0x40180165, .val = 0x6b }, /* CP_DTOP_CTRL_9 */
+-	/*
+-	 * L_DET_EN is left disabled: asserting SDCA_4 before the machine
+-	 * card registers the jack blocks the deferred card probe.
+-	 */
+ };
+ 
+ /* Function Descriptor */
+@@ -915,6 +901,18 @@ static struct sdca_function_data wcd9378_sdca_data = {
+ /* Vendor SCP register: host clock divide-by-2 (bank 1 shadow). */
+ #define WCD9378_SCP_HOST_CLK_DIV2_CTL_B1	0xf0
+ 
++#define WCD9378_ANA_MBHC_MECH_ADDR		0x40180014
++#define WCD9378_ANA_MBHC_MECH_ENABLE		0xb5
++#define WCD9378_ANA_MBHC_MECH_DET_TYP		0x20
++#define WCD9378_ANA_MBHC_ELECT_ADDR		0x40180015
++#define WCD9378_ANA_MBHC_ELECT_BIAS_EN		0x01
++#define WCD9378_MBHC_NEW_INT_MECH_DET_CURRENT_ADDR	0x401801b1
++#define WCD9378_MBHC_HSDET_PULLUP_CTL_2P0_UA		0x08
++#define WCD9378_MBHC_NEW_PLUG_DETECT_CTL_ADDR		0x40180122
++#define WCD9378_MBHC_INSREM_DBNC_96MS			0x06
++#define WCD9378_MBHC_NEW_CTL_1_ADDR		0x40180120
++#define WCD9378_MBHC_NEW_CTL_1_RCO_EN		0x80
++
+ /* Slave ports 1..8, mapped to master ports via qcom,port-mapping. */
+ #define WCD9378_SDCA_MAX_PORTS			8
+ 
+@@ -922,6 +920,30 @@ static const char * const wcd9378_sdca_supplies[] = {
+ 	"vdd-buck", "vdd-rxtx", "vdd-io", "vdd-mic-bias",
+ };
+ 
++/*
++ * SDCA_CASCADE is specified as the read-only OR of the SDCA interrupt
++ * status bits, so the bus driver never writes it.  On this part the bit
++ * latches instead: left asserted it holds SCP_INT1.PORT_0 set and the
++ * peripheral never leaves ALERT, so sdw_handle_slave_alerts() retries to
++ * MAX_RETRY on every jack event.  Clear it from this callback, which runs
++ * after the cascaded sources have been serviced and before the bus
++ * re-reads DP0_INT.
++ */
++int wcd9378_sdca_interrupt_callback(struct sdw_slave *slave,
++				    struct sdw_slave_intr_status *status)
++{
++	int ret;
++
++	if (!status->sdca_cascade)
++		return 0;
++
++	ret = sdw_write_no_pm(slave, SDW_DP0_INT, SDW_DP0_SDCA_CASCADE);
++	if (ret < 0)
++		dev_err(&slave->dev, "SDCA_CASCADE clear failed:%d\n", ret);
++
++	return 0;
++}
++
+ int wcd9378_sdca_read_prop(struct sdw_slave *slave)
+ {
+ 	struct sdw_slave_prop *prop = &slave->prop;
+@@ -1021,8 +1043,97 @@ static int wcd9378_sdca_populate_function(struct device *dev,
+ 	return 0;
+ }
+ 
++static int wcd9378_sdca_set_jack(struct sdw_slave *slave, struct regmap *dev_regmap)
++{
++	struct device *dev = &slave->dev;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0) {
++		dev_err(dev, "failed to resume for jack detect enable: %d\n", ret);
++		return ret;
++	}
++
++	ret = regmap_write(dev_regmap, WCD9378_MBHC_NEW_INT_MECH_DET_CURRENT_ADDR,
++			   WCD9378_MBHC_HSDET_PULLUP_CTL_2P0_UA);
++	if (ret) {
++		dev_err(dev, "MBHC_NEW_INT_MECH_DET_CURRENT: %d\n", ret);
++		goto out;
++	}
++
++	ret = regmap_write(dev_regmap, WCD9378_ANA_MBHC_MECH_ADDR,
++			   WCD9378_ANA_MBHC_MECH_ENABLE);
++	if (ret) {
++		dev_err(dev, "ANA_MBHC_MECH: %d\n", ret);
++		goto out;
++	}
++
++	ret = regmap_write(dev_regmap, WCD9378_MBHC_NEW_PLUG_DETECT_CTL_ADDR,
++			   WCD9378_MBHC_INSREM_DBNC_96MS);
++	if (ret) {
++		dev_err(dev, "MBHC_NEW_PLUG_DETECT_CTL: %d\n", ret);
++		goto out;
++	}
++
++	ret = regmap_write(dev_regmap, WCD9378_ANA_MBHC_ELECT_ADDR,
++			   WCD9378_ANA_MBHC_ELECT_BIAS_EN);
++	if (ret) {
++		dev_err(dev, "ANA_MBHC_ELECT: %d\n", ret);
++		goto out;
++	}
++
++	ret = regmap_write(dev_regmap, WCD9378_MBHC_NEW_CTL_1_ADDR,
++			   WCD9378_MBHC_NEW_CTL_1_RCO_EN);
++	if (ret)
++		dev_err(dev, "MBHC_NEW_CTL_1: %d\n", ret);
++
++out:
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++
++	return ret;
++}
++
++/*
++ * MECH_DET_TYP selects the transition direction the mechanical detector is
++ * armed for; toggle it after each event so the next one is still seen.
++ */
++static int wcd9378_sdca_post_jack_irq_process(struct sdw_slave *slave,
++					      struct regmap *dev_regmap)
++{
++	struct device *dev = &slave->dev;
++	unsigned int val;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0) {
++		dev_err(dev, "failed to resume for mech detect rearm: %d\n", ret);
++		return ret;
++	}
++
++	ret = regmap_read(dev_regmap, WCD9378_ANA_MBHC_MECH_ADDR, &val);
++	if (ret) {
++		dev_err(dev, "ANA_MBHC_MECH read for rearm: %d\n", ret);
++		goto out;
++	}
++
++	val ^= WCD9378_ANA_MBHC_MECH_DET_TYP;
++
++	ret = regmap_write(dev_regmap, WCD9378_ANA_MBHC_MECH_ADDR, val);
++	if (ret)
++		dev_err(dev, "ANA_MBHC_MECH write for rearm: %d\n", ret);
++
++out:
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++
++	return ret;
++}
++
+ static const struct sdca_class_ops wcd9378_sdca_class_ops = {
+-	.populate_function = wcd9378_sdca_populate_function,
++	.populate_function	= wcd9378_sdca_populate_function,
++	.set_jack		= wcd9378_sdca_set_jack,
++	.post_jack_irq_process	= wcd9378_sdca_post_jack_irq_process,
+ };
+ 
+ int wcd9378_sdca_probe(struct sdw_slave *slave,
+diff --git a/sound/soc/codecs/wcd9378-sdca.h b/sound/soc/codecs/wcd9378-sdca.h
+index 6ddae9da395b..eda37865cbd2 100644
+--- a/sound/soc/codecs/wcd9378-sdca.h
++++ b/sound/soc/codecs/wcd9378-sdca.h
+@@ -11,6 +11,8 @@ int  wcd9378_sdca_probe(struct sdw_slave *slave,
+ 			const struct sdw_device_id *id);
+ void wcd9378_sdca_remove(struct sdw_slave *slave);
+ int  wcd9378_sdca_read_prop(struct sdw_slave *slave);
++int  wcd9378_sdca_interrupt_callback(struct sdw_slave *slave,
++				     struct sdw_slave_intr_status *status);
+ 
+ int wcd9378_sdca_runtime_suspend(struct device *dev);
+ int wcd9378_sdca_runtime_resume(struct device *dev);
+diff --git a/sound/soc/codecs/wcd9378-sdw.c b/sound/soc/codecs/wcd9378-sdw.c
+index 52295e7646cf..f7e2ce963eb1 100644
+--- a/sound/soc/codecs/wcd9378-sdw.c
++++ b/sound/soc/codecs/wcd9378-sdw.c
+@@ -23,7 +23,8 @@ static const struct dev_pm_ops wcd9378_sdw_pm_ops = {
+ };
+ 
+ static const struct sdw_slave_ops wcd9378_sdw_ops = {
+-	.read_prop = wcd9378_sdca_read_prop,
++	.read_prop		= wcd9378_sdca_read_prop,
++	.interrupt_callback	= wcd9378_sdca_interrupt_callback,
+ };
+ 
+ static const struct sdw_device_id wcd9378_sdw_id[] = {
+-- 
+2.56.1
+

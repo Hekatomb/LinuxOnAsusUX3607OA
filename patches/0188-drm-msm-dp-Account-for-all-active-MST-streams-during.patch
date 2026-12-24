@@ -1,0 +1,44 @@
+From 8accd37e6e9519d0e05e024457678f080258f153 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 11 Dec 2026 20:48:00 +0100
+Subject: [PATCH 188/337] drm/msm/dp: Account for all active MST streams during
+ link maintenance
+
+Check all stream pixel clocks instead of only the panel stream clock before pushing idle and restoring video after link retraining.
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/gpu/drm/msm/dp/dp_ctrl.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 77c64139eaea..387600173546 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -2136,8 +2136,13 @@ static int msm_dp_ctrl_link_maintenance(struct msm_dp_ctrl_private *ctrl,
+ {
+ 	int ret = 0;
+ 	int training_step = DP_TRAINING_NONE;
++	bool stream_active = false;
++	unsigned int i;
+ 
+-	if (ctrl->stream_clks_on[panel->stream_id])
++	for (i = DP_STREAM_0; i < ctrl->num_pixel_clks; i++)
++		stream_active |= ctrl->stream_clks_on[i];
++
++	if (stream_active)
+ 		msm_dp_ctrl_push_idle(&ctrl->msm_dp_ctrl);
+ 
+ 	ctrl->link->phy_params.p_level = 0;
+@@ -2146,7 +2151,7 @@ static int msm_dp_ctrl_link_maintenance(struct msm_dp_ctrl_private *ctrl,
+ 	reinit_completion(&ctrl->video_comp);
+ 
+ 	ret = msm_dp_ctrl_setup_main_link(ctrl, panel, &training_step);
+-	if (ret || !ctrl->stream_clks_on[panel->stream_id])
++	if (ret || !stream_active)
+ 		goto end;
+ 
+ 	msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
+-- 
+2.56.1
+

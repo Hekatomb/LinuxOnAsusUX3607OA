@@ -1,0 +1,38 @@
+From 7c9d1e81db26e09394554efed023fee1f8da8104 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Wed, 25 Nov 2026 10:38:25 +0000
+Subject: [PATCH 198/337] soundwire: qcom: program SSP period on multi-master
+ primary
+
+v3.1.0+ frame generators derive the superframe boundary from the
+current row/col geometry via SSP_PERIOD in FRAME_CTRL_BANK. Program
+it at init and each bank switch, and zero CLK_DIV in the same write
+so a stale divider does not survive.
+
+The primary owns the clock; the dependent mirrors its frame.
+
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+---
+ drivers/soundwire/qcom.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index a4cb62897192..37eb099efaa7 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -105,6 +105,12 @@
+ #define SWRM_MCP_SLV_STATUS					0x1090
+ #define SWRM_MCP_SLV_STATUS_MASK				GENMASK(1, 0)
+ #define SWRM_MCP_SLV_STATUS_SZ					2
++#define SWRM_MCP_FRAME_CTRL_BANK_CLK_DIV_BMSK GENMASK(10, 8)
++#define SWRM_MCP_FRAME_CTRL_BANK_SSP_PERIOD_BMSK GENMASK(23, 16)
++#define SWRM_INPUT_CLK_HZ 19200000
++#define SWRM_SSP_RATE_HZ 4000
++#define SWRM_SSP_PERIOD(rows, cols) \
++        (SWRM_INPUT_CLK_HZ / ((rows) * (cols) * SWRM_SSP_RATE_HZ) - 1)
+ 
+ #define SWRM_DPn_PORT_CTRL_BANK(offset, n, m)	(offset + 0x100 * (n - 1) + 0x40 * m)
+ #define SWRM_DPn_PORT_CTRL_2_BANK(offset, n, m)	(offset + 0x100 * (n - 1) + 0x40 * m)
+-- 
+2.56.1
+

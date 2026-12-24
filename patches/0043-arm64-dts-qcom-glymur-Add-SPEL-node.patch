@@ -1,0 +1,46 @@
+From 50b7e5c0ce54c32f46606deb7cc51dc80a90762f Mon Sep 17 00:00:00 2001
+From: Manaf Meethalavalappu Pallikunhi <manaf.pallikunhi@oss.qualcomm.com>
+Date: Tue, 15 Dec 2026 20:43:59 +0530
+Subject: [PATCH 043/337] arm64: dts: qcom: glymur: Add SPEL node
+
+The Qualcomm SoC Power and Electrical Limits (SPEL) provides hardware
+based power monitoring and limiting capabilities for various power
+domains including System, SoC, CPU clusters, GPU, and various other
+subsystems for glymur.
+
+Add the power-limits node so the qcom_spel driver can bind to it via
+the qcom,glymur-spel compatible.
+
+Signed-off-by: Manaf Meethalavalappu Pallikunhi <manaf.pallikunhi@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Tested-by: Abel Vesa <abel.vesa@oss.qualcomm.com> # ThinkPad T14s Gen 7
+Tested-by: Daniel Lezcano <daniel.lezcano@oss.qualcomm.com> # Asus ZenBook A16
+Reviewed-by: Daniel Lezcano <daniel.lezcano@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur.dtsi | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+index 4217ecee7cb5..ce725faf79e6 100644
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -6405,6 +6405,16 @@ spmi_bus2: spmi@c448000 {
+ 			};
+ 		};
+ 
++		power-limits@ef3b000 {
++			compatible = "qcom,glymur-spel";
++			reg = <0x0 0x0ef3b000 0x0 0x1000>,
++			      <0x0 0x0ef3d000 0x0 0x1000>,
++			      <0x0 0x0ef3e000 0x0 0x1000>;
++			reg-names = "config",
++				    "constraints",
++				    "nodes";
++		};
++
+ 		tlmm: pinctrl@f100000 {
+ 			compatible = "qcom,glymur-tlmm";
+ 			reg = <0x0 0x0f100000 0x0 0xf00000>;
+-- 
+2.56.1
+

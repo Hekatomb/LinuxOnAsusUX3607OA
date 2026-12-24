@@ -1,0 +1,566 @@
+From c47c8b839352f1eacbe72edf438c36c7b27eae48 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Wed, 2 Dec 2026 22:07:50 +0100
+Subject: [PATCH 015/337] coresight: Restore experimental TRBE polling and live
+ read
+
+---
+ drivers/hwtracing/coresight/coresight-core.c  |   9 +-
+ drivers/hwtracing/coresight/coresight-sysfs.c |   9 +
+ drivers/hwtracing/coresight/coresight-trbe.c  | 482 ++++++++++++++++++
+ 3 files changed, 498 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/hwtracing/coresight/coresight-core.c b/drivers/hwtracing/coresight/coresight-core.c
+index d2f9c1fb77d9..49ca3d8672b5 100644
+--- a/drivers/hwtracing/coresight/coresight-core.c
++++ b/drivers/hwtracing/coresight/coresight-core.c
+@@ -1219,8 +1219,13 @@ coresight_find_default_sink(struct coresight_device *csdev)
+ 
+ 	/* look for a default sink if we have not found for this device */
+ 	if (!csdev->def_sink) {
+-		if (coresight_is_percpu_source(csdev))
+-			csdev->def_sink = per_cpu(csdev_sink, csdev->cpu);
++		if (coresight_is_percpu_source(csdev)) {
++			struct coresight_device *sink = per_cpu(csdev_sink, csdev->cpu);
++
++			/* A sysfs-only CPU sink cannot supply a perf AUX buffer. */
++			if (sink && sink_ops(sink)->alloc_buffer)
++				csdev->def_sink = sink;
++		}
+ 		if (!csdev->def_sink)
+ 			csdev->def_sink = coresight_find_sink(csdev, &depth);
+ 	}
+diff --git a/drivers/hwtracing/coresight/coresight-sysfs.c b/drivers/hwtracing/coresight/coresight-sysfs.c
+index 75000fe64fda..4bd20e343785 100644
+--- a/drivers/hwtracing/coresight/coresight-sysfs.c
++++ b/drivers/hwtracing/coresight/coresight-sysfs.c
+@@ -124,6 +124,15 @@ coresight_find_activated_sysfs_sink(struct coresight_device *csdev)
+ 	     csdev->sysfs_sink_activated)
+ 		return csdev;
+ 
++	/* A CPU-local sink has no graph endpoint (e.g. experimental TRBE). */
++	if (coresight_is_percpu_source(csdev)) {
++		sink = coresight_get_percpu_sink(csdev->cpu);
++		if (sink && !(sink->flags & CORESIGHT_DESC_NO_SYSFS_MODE) &&
++		    sink->sysfs_sink_activated)
++			return sink;
++		sink = NULL;
++	}
++
+ 	/*
+ 	 * Recursively explore each port found on this element.
+ 	 */
+diff --git a/drivers/hwtracing/coresight/coresight-trbe.c b/drivers/hwtracing/coresight/coresight-trbe.c
+index 3fa663c7f026..37f17ec800b1 100644
+--- a/drivers/hwtracing/coresight/coresight-trbe.c
++++ b/drivers/hwtracing/coresight/coresight-trbe.c
+@@ -18,6 +18,12 @@
+ #include <asm/barrier.h>
+ #include <asm/cpufeature.h>
+ #include <linux/kvm_host.h>
++#include <linux/cpu.h>
++#include <linux/debugfs.h>
++#include <linux/fs.h>
++#include <linux/timekeeping.h>
++#include <linux/mutex.h>
++#include <linux/sizes.h>
+ #include <linux/vmalloc.h>
+ 
+ #include "coresight-self-hosted-trace.h"
+@@ -1647,10 +1653,481 @@ static struct platform_driver arm_trbe_driver = {
+ 	.remove = arm_trbe_device_remove,
+ };
+ 
++/*
++ * Experimental, CPU0-only, interrupt-free sysfs sink.  Do not register the
++ * normal TRBE platform driver when this mode is selected.  The normal driver
++ * remains unchanged when poll_cpu0 is false.
++ */
++#define TRBE_POLL_SIZE SZ_1M
++#define TRBE_POLL_NAME "arm_trbe_poll"
++
++static bool poll_cpu0;
++module_param(poll_cpu0, bool, 0444);
++MODULE_PARM_DESC(poll_cpu0, "Experimental CPU0 circular TRBE sink without PPI (sysfs only)");
++
++/* CPU0 publishes to the inactive slot before advancing the sequence. */
++struct trbe_poll_checkpoint {
++	u64 time_ns;
++	u64 offset;
++	u64 status;
++	u64 limitr;
++	unsigned int stage;
++};
++
++enum trbe_poll_stage {
++	TRBE_POLL_STARTED = 1,
++	TRBE_POLL_PM_SAVED,
++	TRBE_POLL_STOPPED,
++};
++
++struct trbe_poll {
++	struct trbe_cpudata cpu;
++	struct coresight_device *csdev;
++	struct dentry *debugfs;
++	struct mutex lock;
++	void *buffer;
++	u64 status;
++	u64 offset;
++	u64 limitr;
++	bool captured;
++	int result;
++	unsigned int checkpoint_seq;
++	struct trbe_poll_checkpoint checkpoint[2];
++};
++
++static struct platform_device *trbe_poll_pdev;
++
++/* Called only on CPU0, with normal interrupts disabled. No remote IPI. */
++static void trbe_poll_publish(struct trbe_poll *poll, unsigned int stage,
++			      u64 ptr, u64 status, u64 limitr)
++{
++	unsigned long base = (unsigned long)poll->buffer;
++	unsigned int seq = READ_ONCE(poll->checkpoint_seq) + 1;
++	struct trbe_poll_checkpoint *cp = &poll->checkpoint[seq & 1];
++
++	/* Order the previous publication before reusing its old slot. */
++	smp_wmb();
++	WRITE_ONCE(cp->time_ns, ktime_get_mono_fast_ns());
++	WRITE_ONCE(cp->offset, (ptr >= base && ptr <= base + TRBE_POLL_SIZE) ?
++		   ptr - base : U64_MAX);
++	WRITE_ONCE(cp->status, status);
++	WRITE_ONCE(cp->limitr, limitr);
++	WRITE_ONCE(cp->stage, stage);
++	smp_store_release(&poll->checkpoint_seq, seq);
++}
++
++
++static void trbe_poll_check_cpu(void *arg)
++{
++	struct trbe_poll *poll = arg;
++	u64 id;
++
++	poll->result = -EOPNOTSUPP;
++	if (!is_trbe_available())
++		return;
++	id = read_sysreg_s(SYS_TRBIDR_EL1);
++	if (!is_trbe_programmable(id) || !get_trbe_flag_update(id) ||
++	    get_trbe_address_align(id) > PAGE_SHIFT)
++		return;
++
++	poll->cpu.cpu = smp_processor_id();
++	trbe_check_errata(&poll->cpu);
++	/* Do not try CBUF on CPUs with the known out-of-range workaround. */
++	if (trbe_is_broken(&poll->cpu) ||
++	    trbe_may_write_out_of_range(&poll->cpu))
++		return;
++
++	if (is_trbe_enabled() || is_trbe_irq(read_sysreg_s(SYS_TRBSR_EL1))) {
++		poll->result = -EBUSY;
++		return;
++	}
++	poll->result = 0;
++}
++
++static void trbe_poll_start_cpu(void *arg)
++{
++	struct trbe_poll *poll = arg;
++	unsigned long base = (unsigned long)poll->buffer;
++	u64 limitr;
++
++	trbe_poll_check_cpu(poll);
++	if (poll->result)
++		return;
++
++	/* Source is not enabled yet; the normal CoreSight path starts it next. */
++	write_sysreg_s(0, SYS_TRBSR_EL1);
++	write_sysreg_s(base, SYS_TRBBASER_EL1);
++	write_sysreg_s(base, SYS_TRBPTR_EL1);
++	limitr = (base + TRBE_POLL_SIZE) |
++		 ((u64)TRBLIMITR_EL1_FM_CBUF << TRBLIMITR_EL1_FM_SHIFT) |
++		 ((u64)TRBLIMITR_EL1_TM_IGNR << TRBLIMITR_EL1_TM_SHIFT);
++	/* nVM=0: virtual buffer addresses, as in the normal perf sink. */
++	isb();
++	set_trbe_enabled(&poll->cpu, limitr);
++	isb();
++	trbe_poll_publish(poll, TRBE_POLL_STARTED, base, 0,
++			  read_sysreg_s(SYS_TRBLIMITR_EL1));
++	pr_info("poll CPU0: enabled limitr=%016llx\n",
++		read_sysreg_s(SYS_TRBLIMITR_EL1));
++}
++
++static void trbe_poll_stop_cpu(void *arg)
++{
++	struct trbe_poll *poll = arg;
++	u64 trfcr, ptr;
++	unsigned long base = (unsigned long)poll->buffer;
++
++	/* Source has been disabled by CoreSight before calling the sink. */
++	trfcr = cpu_prohibit_trace();
++	poll->limitr = read_sysreg_s(SYS_TRBLIMITR_EL1);
++	trbe_drain_and_disable_local(&poll->cpu);
++	trbe_drain_buffer();
++	poll->status = read_sysreg_s(SYS_TRBSR_EL1);
++	ptr = read_sysreg_s(SYS_TRBPTR_EL1);
++	poll->offset = (ptr >= base && ptr <= base + TRBE_POLL_SIZE) ?
++		       ptr - base : U64_MAX;
++	trbe_poll_publish(poll, TRBE_POLL_STOPPED, ptr,
++			  poll->status, poll->limitr);
++	trbe_reset_local(&poll->cpu);
++	isb();
++	write_trfcr(trfcr);
++	pr_info("poll CPU0: stopped offset=%llu status=%016llx limitr=%016llx\n",
++		poll->offset, poll->status, poll->limitr);
++}
++
++static struct trbe_poll *trbe_poll_from_csdev(struct coresight_device *csdev)
++{
++	struct trbe_cpudata *cpu = dev_get_drvdata(&csdev->dev);
++
++	return container_of(cpu, struct trbe_poll, cpu);
++}
++
++static int trbe_poll_enable(struct coresight_device *csdev, enum cs_mode mode,
++			    struct coresight_path *path)
++{
++	struct trbe_poll *poll = trbe_poll_from_csdev(csdev);
++	int ret;
++
++	if (mode != CS_MODE_SYSFS)
++		return -EINVAL;
++
++	mutex_lock(&poll->lock);
++	if (!coresight_take_mode(csdev, CS_MODE_SYSFS)) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	poll->captured = false;
++	memset(poll->buffer, 0, TRBE_POLL_SIZE + PAGE_SIZE);
++	ret = smp_call_function_single(0, trbe_poll_start_cpu, poll, 1);
++	if (!ret)
++		ret = poll->result;
++	if (ret)
++		coresight_set_mode(csdev, CS_MODE_DISABLED);
++out:
++	mutex_unlock(&poll->lock);
++	return ret;
++}
++
++static int trbe_poll_disable(struct coresight_device *csdev)
++{
++	struct trbe_poll *poll = trbe_poll_from_csdev(csdev);
++	int ret = 0;
++
++	mutex_lock(&poll->lock);
++	if (coresight_get_mode(csdev) != CS_MODE_SYSFS)
++		goto out;
++	ret = smp_call_function_single(0, trbe_poll_stop_cpu, poll, 1);
++	if (!ret) {
++		poll->captured = true;
++		coresight_set_mode(csdev, CS_MODE_DISABLED);
++	} else {
++		pr_err("poll CPU0: cannot stop capture: %d; do not unload driver\n", ret);
++	}
++out:
++	mutex_unlock(&poll->lock);
++	return ret;
++}
++
++static const struct coresight_ops_sink trbe_poll_sink_ops = {
++	.enable = trbe_poll_enable,
++	.disable = trbe_poll_disable,
++};
++
++static int trbe_poll_pm_save(struct coresight_device *csdev)
++{
++	struct trbe_poll *poll = trbe_poll_from_csdev(csdev);
++	struct trbe_save_state *state = &poll->cpu.save_state;
++	int ret = arm_trbe_save(csdev);
++
++	if (!ret)
++		trbe_poll_publish(poll, TRBE_POLL_PM_SAVED, state->trbptr,
++				  state->trbsr, state->trblimitr);
++	return ret;
++}
++
++static const struct coresight_ops trbe_poll_cs_ops = {
++	.pm_save_disable = trbe_poll_pm_save,
++	.pm_restore_enable = arm_trbe_restore,
++	.sink_ops = &trbe_poll_sink_ops,
++};
++
++static ssize_t trbe_poll_data_read(struct file *file, char __user *buf,
++				   size_t len, loff_t *pos)
++{
++	struct trbe_poll *poll = file->private_data;
++	ssize_t ret;
++
++	mutex_lock(&poll->lock);
++	if (!poll->captured || coresight_get_mode(poll->csdev) != CS_MODE_DISABLED)
++		ret = -EBUSY;
++	else
++		ret = simple_read_from_buffer(buf, len, pos, poll->buffer, TRBE_POLL_SIZE);
++	mutex_unlock(&poll->lock);
++	return ret;
++}
++
++static ssize_t trbe_poll_info_read(struct file *file, char __user *buf,
++				   size_t len, loff_t *pos)
++{
++	struct trbe_poll *poll = file->private_data;
++	char text[256];
++	ssize_t ret;
++	int n;
++
++	mutex_lock(&poll->lock);
++	if (!poll->captured || coresight_get_mode(poll->csdev) != CS_MODE_DISABLED) {
++		ret = -EBUSY;
++	} else {
++		n = scnprintf(text, sizeof(text),
++			      "size=%u\noffset=%llu\nTRBSR=%016llx\nTRBLIMITR=%016llx\n",
++			      (unsigned int)TRBE_POLL_SIZE, poll->offset,
++			      poll->status, poll->limitr);
++		ret = simple_read_from_buffer(buf, len, pos, text, n);
++	}
++	mutex_unlock(&poll->lock);
++	return ret;
++}
++
++/*
++ * Deliberately do not take poll->lock or call CPU0 here.  The lock may
++ * be held by a caller stuck waiting for CPU0.  This is a raw, potentially
++ * changing memory image, not a drained or consistent trace snapshot.
++ * Normal debugfs file lifetime protection covers removal of the buffer.
++ */
++static ssize_t trbe_poll_live_data_read(struct file *file, char __user *buf,
++					size_t len, loff_t *pos)
++{
++	struct trbe_poll *poll = file->private_data;
++
++	return simple_read_from_buffer(buf, len, pos, poll->buffer, TRBE_POLL_SIZE);
++}
++
++static ssize_t trbe_poll_live_info_read(struct file *file, char __user *buf,
++					size_t len, loff_t *pos)
++{
++	struct trbe_poll *poll = file->private_data;
++	struct trbe_poll_checkpoint cp, *slot;
++	unsigned int seq;
++	char text[384];
++	int i, n;
++
++	/* Bounded retry: never wait for a potentially stalled writer. */
++	for (i = 0; i < 4; i++) {
++		seq = smp_load_acquire(&poll->checkpoint_seq);
++		slot = &poll->checkpoint[seq & 1];
++		cp.time_ns = READ_ONCE(slot->time_ns);
++		cp.offset = READ_ONCE(slot->offset);
++		cp.status = READ_ONCE(slot->status);
++		cp.limitr = READ_ONCE(slot->limitr);
++		cp.stage = READ_ONCE(slot->stage);
++		smp_rmb();
++		if (seq == READ_ONCE(poll->checkpoint_seq))
++			break;
++	}
++	if (i == 4)
++		return -EAGAIN;
++
++	n = scnprintf(text, sizeof(text),
++		      "size=%u\nseq=%u\nstage=%u\ntime_ns=%llu\nnow_ns=%llu\n"
++		      "offset=%llu\nTRBSR=%016llx\nTRBLIMITR=%016llx\n",
++		      (unsigned int)TRBE_POLL_SIZE, seq, cp.stage, cp.time_ns,
++		      ktime_get_mono_fast_ns(), cp.offset, cp.status, cp.limitr);
++	return simple_read_from_buffer(buf, len, pos, text, n);
++}
++
++static const struct file_operations trbe_poll_live_data_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = trbe_poll_live_data_read,
++	.llseek = default_llseek,
++};
++
++static const struct file_operations trbe_poll_live_info_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = trbe_poll_live_info_read,
++	.llseek = default_llseek,
++};
++
++static const struct file_operations trbe_poll_data_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = trbe_poll_data_read,
++	.llseek = default_llseek,
++};
++
++static const struct file_operations trbe_poll_info_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = trbe_poll_info_read,
++	.llseek = default_llseek,
++};
++
++static int trbe_poll_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct coresight_desc desc = { 0 };
++	struct trbe_poll *poll;
++	struct dentry *entry;
++	int ret;
++
++	if (arm64_kernel_unmapped_at_el0() || coresight_get_percpu_sink(0))
++		return -EOPNOTSUPP;
++
++	poll = devm_kzalloc_obj(dev, *poll);
++	if (!poll)
++		return -ENOMEM;
++	mutex_init(&poll->lock);
++
++	ret = smp_call_function_single(0, trbe_poll_check_cpu, poll, 1);
++	if (!ret)
++		ret = poll->result;
++	if (ret)
++		return dev_err_probe(dev, ret, "CPU0 TRBE unavailable or unsafe\n");
++
++	/* Allocate a spare mapped page after LIMIT, not part of the trace. */
++	poll->buffer = vzalloc(TRBE_POLL_SIZE + PAGE_SIZE);
++	if (!poll->buffer)
++		return -ENOMEM;
++
++	desc.pdata = devm_kzalloc_obj(dev, *desc.pdata);
++	if (!desc.pdata) {
++		ret = -ENOMEM;
++		goto free_buffer;
++	}
++	desc.name = "trbe_poll0";
++	desc.type = CORESIGHT_DEV_TYPE_SINK;
++	desc.subtype.sink_subtype = CORESIGHT_DEV_SUBTYPE_SINK_PERCPU_SYSMEM;
++	desc.ops = &trbe_poll_cs_ops;
++	desc.dev = dev;
++	desc.cpu = 0;
++	desc.flags = CORESIGHT_DESC_CPU_BOUND;
++	poll->csdev = coresight_register(&desc);
++	if (IS_ERR(poll->csdev)) {
++		ret = PTR_ERR(poll->csdev);
++		goto free_buffer;
++	}
++	dev_set_drvdata(&poll->csdev->dev, &poll->cpu);
++
++	poll->debugfs = debugfs_create_dir("trbe_poll0", NULL);
++	if (IS_ERR_OR_NULL(poll->debugfs)) {
++		ret = poll->debugfs ? PTR_ERR(poll->debugfs) : -ENOMEM;
++		goto unregister;
++	}
++	entry = debugfs_create_file("data", 0400, poll->debugfs, poll,
++				    &trbe_poll_data_fops);
++	if (IS_ERR_OR_NULL(entry)) {
++		ret = entry ? PTR_ERR(entry) : -ENOMEM;
++		goto remove_debugfs;
++	}
++	entry = debugfs_create_file("info", 0400, poll->debugfs, poll,
++				    &trbe_poll_info_fops);
++	if (IS_ERR_OR_NULL(entry)) {
++		ret = entry ? PTR_ERR(entry) : -ENOMEM;
++		goto remove_debugfs;
++	}
++
++	entry = debugfs_create_file("live_data", 0400, poll->debugfs, poll,
++				    &trbe_poll_live_data_fops);
++	if (IS_ERR_OR_NULL(entry)) {
++		ret = entry ? PTR_ERR(entry) : -ENOMEM;
++		goto remove_debugfs;
++	}
++	entry = debugfs_create_file("live_info", 0400, poll->debugfs, poll,
++				    &trbe_poll_live_info_fops);
++	if (IS_ERR_OR_NULL(entry)) {
++		ret = entry ? PTR_ERR(entry) : -ENOMEM;
++		goto remove_debugfs;
++	}
++
++	platform_set_drvdata(pdev, poll);
++	coresight_set_percpu_sink(0, poll->csdev);
++	dev_info(dev, "registered experimental CPU0 circular sink, no IRQ\n");
++	return 0;
++
++remove_debugfs:
++	debugfs_remove_recursive(poll->debugfs);
++unregister:
++	coresight_unregister(poll->csdev);
++free_buffer:
++	vfree(poll->buffer);
++	return ret;
++}
++
++static void trbe_poll_remove(struct platform_device *pdev)
++{
++	struct trbe_poll *poll = platform_get_drvdata(pdev);
++	bool active = coresight_get_mode(poll->csdev) != CS_MODE_DISABLED;
++
++	debugfs_remove_recursive(poll->debugfs);
++	coresight_set_percpu_sink(0, NULL);
++	coresight_unregister(poll->csdev);
++	/* Never release memory potentially still targeted by TRBE. */
++	if (!WARN_ON(active))
++		vfree(poll->buffer);
++}
++
++static struct platform_driver trbe_poll_driver = {
++	.probe = trbe_poll_probe,
++	.remove = trbe_poll_remove,
++	.driver = {
++		.name = TRBE_POLL_NAME,
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int trbe_poll_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&trbe_poll_driver);
++	if (ret)
++		return ret;
++	trbe_poll_pdev = platform_device_register_simple(TRBE_POLL_NAME,
++						       PLATFORM_DEVID_NONE, NULL, 0);
++	if (IS_ERR(trbe_poll_pdev)) {
++		ret = PTR_ERR(trbe_poll_pdev);
++		goto unregister_driver;
++	}
++	if (!platform_get_drvdata(trbe_poll_pdev)) {
++		platform_device_unregister(trbe_poll_pdev);
++		ret = -ENODEV;
++		goto unregister_driver;
++	}
++	return 0;
++unregister_driver:
++	platform_driver_unregister(&trbe_poll_driver);
++	return ret;
++}
++
+ static int __init arm_trbe_init(void)
+ {
+ 	int ret;
+ 
++	if (poll_cpu0)
++		return trbe_poll_init();
++
+ 	ret = platform_driver_register(&arm_trbe_driver);
+ 	if (!ret)
+ 		return 0;
+@@ -1661,6 +2138,11 @@ static int __init arm_trbe_init(void)
+ 
+ static void __exit arm_trbe_exit(void)
+ {
++	if (poll_cpu0) {
++		platform_device_unregister(trbe_poll_pdev);
++		platform_driver_unregister(&trbe_poll_driver);
++		return;
++	}
+ 	platform_driver_unregister(&arm_trbe_driver);
+ }
+ module_init(arm_trbe_init);
+-- 
+2.56.1
+

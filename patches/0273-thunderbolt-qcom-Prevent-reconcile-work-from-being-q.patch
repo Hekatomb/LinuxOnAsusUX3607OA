@@ -1,0 +1,27 @@
+From f6078ca4547641b4b9e0e733ce6319787fb970fe Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 27 Nov 2026 14:36:22 +0100
+Subject: [PATCH 273/337] thunderbolt: qcom: Prevent reconcile work from being
+ queued during teardown
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/thunderbolt/qcom.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/thunderbolt/qcom.c b/drivers/thunderbolt/qcom.c
+index 721feeccd736..71cf4f297267 100644
+--- a/drivers/thunderbolt/qcom.c
++++ b/drivers/thunderbolt/qcom.c
+@@ -2234,6 +2234,8 @@ static void qcom_usb4_remove(struct platform_device *pdev)
+ 	nhi = tb->nhi;
+ 	qcusb4 = container_of(nhi, struct qcom_usb4, nhi);
+ 
++	scoped_guard(mutex, &qcusb4->typec_lock) qcusb4->reconcile_enabled = false;
++
+ 	devm_release_action(dev, qcom_usb4_unregister_typec_mux, qcusb4->typec_mux);
+ 	devm_release_action(dev, qcom_usb4_unregister_typec_switch, qcusb4->typec_sw);
+ 	devm_release_action(dev, devm_work_drop, &qcusb4->reconcile_work);
+-- 
+2.56.1
+

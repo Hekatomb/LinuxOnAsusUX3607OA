@@ -1,0 +1,277 @@
+From ab123e2761b39d6711f979369fd203a41c91f668 Mon Sep 17 00:00:00 2001
+From: Yingchao Deng <yingchao.deng@oss.qualcomm.com>
+Date: Thu, 17 Dec 2026 06:37:54 -0800
+Subject: [PATCH 021/337] coresight: cti: use __reg_addr() helper for register
+ access
+
+Introduce a static inline __reg_addr(drvdata, off, index) helper in
+coresight-cti.h to compute MMIO addresses from a base offset and a
+per-trigger index, replacing the function-like CTIINEN(n)/CTIOUTEN(n)
+macros with base offsets and explicit index arithmetic. Add reg_addr
+and reg_index_addr convenience macros for zero-index and indexed
+access respectively.
+
+Convert cti_read_single_reg() and cti_write_single_reg() to static
+inline wrappers in coresight-cti.h, and add indexed variants
+cti_read_single_reg_index() / cti_write_single_reg_index() for
+callers that need explicit bank selection.  Extend cs_off_attribute
+with a u32 index field and update coresight_cti_reg_show/store to
+use the attribute's index field directly.
+
+Co-developed-by: Jinlong Mao <jinlong.mao@oss.qualcomm.com>
+Signed-off-by: Jinlong Mao <jinlong.mao@oss.qualcomm.com>
+Signed-off-by: Yingchao Deng <yingchao.deng@oss.qualcomm.com>
+Tested-by: Leo Yan <leo.yan@arm.com>
+---
+ .../hwtracing/coresight/coresight-cti-core.c  | 36 ++++-----------
+ .../hwtracing/coresight/coresight-cti-sysfs.c | 17 ++++---
+ drivers/hwtracing/coresight/coresight-cti.h   | 46 +++++++++++++++++--
+ drivers/hwtracing/coresight/coresight-priv.h  |  4 +-
+ 4 files changed, 64 insertions(+), 39 deletions(-)
+
+diff --git a/drivers/hwtracing/coresight/coresight-cti-core.c b/drivers/hwtracing/coresight/coresight-cti-core.c
+index dba7cf3adcb5..d0e5545aad7f 100644
+--- a/drivers/hwtracing/coresight/coresight-cti-core.c
++++ b/drivers/hwtracing/coresight/coresight-cti-core.c
+@@ -55,16 +55,17 @@ void cti_write_all_hw_regs(struct cti_drvdata *drvdata)
+ 
+ 	/* write the CTI trigger registers */
+ 	for (i = 0; i < config->nr_trig_max; i++) {
+-		writel_relaxed(config->ctiinen[i], drvdata->base + CTIINEN(i));
++		writel_relaxed(config->ctiinen[i],
++			       reg_index_addr(drvdata, CTIINEN, i));
+ 		writel_relaxed(config->ctiouten[i],
+-			       drvdata->base + CTIOUTEN(i));
++			       reg_index_addr(drvdata, CTIOUTEN, i));
+ 	}
+ 
+ 	/* other regs */
+-	writel_relaxed(config->ctigate, drvdata->base + CTIGATE);
++	writel_relaxed(config->ctigate, reg_addr(drvdata, CTIGATE));
+ 	if (config->asicctl_impl)
+-		writel_relaxed(config->asicctl, drvdata->base + ASICCTL);
+-	writel_relaxed(config->ctiappset, drvdata->base + CTIAPPSET);
++		writel_relaxed(config->asicctl, reg_addr(drvdata, ASICCTL));
++	writel_relaxed(config->ctiappset, reg_addr(drvdata, CTIAPPSET));
+ 
+ 	/* re-enable CTI */
+ 	writel_relaxed(1, drvdata->base + CTICONTROL);
+@@ -122,24 +123,6 @@ static int cti_disable_hw(struct cti_drvdata *drvdata)
+ 	return 0;
+ }
+ 
+-u32 cti_read_single_reg(struct cti_drvdata *drvdata, int offset)
+-{
+-	int val;
+-
+-	CS_UNLOCK(drvdata->base);
+-	val = readl_relaxed(drvdata->base + offset);
+-	CS_LOCK(drvdata->base);
+-
+-	return val;
+-}
+-
+-void cti_write_single_reg(struct cti_drvdata *drvdata, int offset, u32 value)
+-{
+-	CS_UNLOCK(drvdata->base);
+-	writel_relaxed(value, drvdata->base + offset);
+-	CS_LOCK(drvdata->base);
+-}
+-
+ void cti_write_intack(struct device *dev, u32 ackval)
+ {
+ 	struct cti_drvdata *drvdata = dev_get_drvdata(dev->parent);
+@@ -333,7 +316,7 @@ int cti_channel_trig_op(struct device *dev, enum cti_chan_op op,
+ 	struct cti_config *config = &drvdata->config;
+ 	u32 chan_bitmask;
+ 	u32 reg_value;
+-	int reg_offset;
++	u32 reg_offset;
+ 
+ 	/* ensure indexes in range */
+ 	if ((channel_idx >= config->nr_ctm_channels) ||
+@@ -355,8 +338,7 @@ int cti_channel_trig_op(struct device *dev, enum cti_chan_op op,
+ 
+ 	/* update the local register values */
+ 	chan_bitmask = BIT(channel_idx);
+-	reg_offset = (direction == CTI_TRIG_IN ? CTIINEN(trigger_idx) :
+-		      CTIOUTEN(trigger_idx));
++	reg_offset = (direction == CTI_TRIG_IN ? CTIINEN : CTIOUTEN);
+ 
+ 	guard(raw_spinlock_irqsave)(&drvdata->spinlock);
+ 
+@@ -376,7 +358,7 @@ int cti_channel_trig_op(struct device *dev, enum cti_chan_op op,
+ 
+ 	/* write through if enabled */
+ 	if (cti_is_active(config))
+-		cti_write_single_reg(drvdata, reg_offset, reg_value);
++		cti_write_single_reg_index(drvdata, reg_offset, trigger_idx, reg_value);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/hwtracing/coresight/coresight-cti-sysfs.c b/drivers/hwtracing/coresight/coresight-cti-sysfs.c
+index 2dacca5c094c..8616c200dce0 100644
+--- a/drivers/hwtracing/coresight/coresight-cti-sysfs.c
++++ b/drivers/hwtracing/coresight/coresight-cti-sysfs.c
+@@ -171,7 +171,7 @@ static ssize_t coresight_cti_reg_show(struct device *dev,
+ 	pm_runtime_get_sync(dev->parent);
+ 
+ 	scoped_guard(raw_spinlock_irqsave, &drvdata->spinlock)
+-		val = cti_read_single_reg(drvdata, cti_attr->off);
++		val = cti_read_single_reg_index(drvdata, cti_attr->off, cti_attr->index);
+ 
+ 	pm_runtime_put_sync(dev->parent);
+ 	return sysfs_emit(buf, "0x%x\n", val);
+@@ -192,7 +192,7 @@ static __maybe_unused ssize_t coresight_cti_reg_store(struct device *dev,
+ 	pm_runtime_get_sync(dev->parent);
+ 
+ 	scoped_guard(raw_spinlock_irqsave, &drvdata->spinlock)
+-		cti_write_single_reg(drvdata, cti_attr->off, val);
++		cti_write_single_reg_index(drvdata, cti_attr->off, cti_attr->index, val);
+ 
+ 	pm_runtime_put_sync(dev->parent);
+ 	return size;
+@@ -202,7 +202,8 @@ static __maybe_unused ssize_t coresight_cti_reg_store(struct device *dev,
+ 	(&((struct cs_off_attribute[]) {				\
+ 	   {								\
+ 		__ATTR(name, 0444, coresight_cti_reg_show, NULL),	\
+-		offset							\
++		offset,							\
++		0							\
+ 	   }								\
+ 	})[0].attr.attr)
+ 
+@@ -211,7 +212,8 @@ static __maybe_unused ssize_t coresight_cti_reg_store(struct device *dev,
+ 	   {								\
+ 		__ATTR(name, 0644, coresight_cti_reg_show,		\
+ 		       coresight_cti_reg_store),			\
+-		offset							\
++		offset,							\
++		0							\
+ 	   }								\
+ 	})[0].attr.attr)
+ 
+@@ -219,7 +221,8 @@ static __maybe_unused ssize_t coresight_cti_reg_store(struct device *dev,
+ 	(&((struct cs_off_attribute[]) {				\
+ 	   {								\
+ 		__ATTR(name, 0200, NULL, coresight_cti_reg_store),	\
+-		offset							\
++		offset,							\
++		0							\
+ 	   }								\
+ 	})[0].attr.attr)
+ 
+@@ -386,7 +389,7 @@ static ssize_t inen_store(struct device *dev,
+ 
+ 	/* write through if enabled */
+ 	if (cti_is_active(config))
+-		cti_write_single_reg(drvdata, CTIINEN(index), val);
++		cti_write_single_reg_index(drvdata, CTIINEN, index, val);
+ 
+ 	return size;
+ }
+@@ -427,7 +430,7 @@ static ssize_t outen_store(struct device *dev,
+ 
+ 	/* write through if enabled */
+ 	if (cti_is_active(config))
+-		cti_write_single_reg(drvdata, CTIOUTEN(index), val);
++		cti_write_single_reg_index(drvdata, CTIOUTEN, index, val);
+ 
+ 	return size;
+ }
+diff --git a/drivers/hwtracing/coresight/coresight-cti.h b/drivers/hwtracing/coresight/coresight-cti.h
+index ef079fc18b72..634bdce5cdfd 100644
+--- a/drivers/hwtracing/coresight/coresight-cti.h
++++ b/drivers/hwtracing/coresight/coresight-cti.h
+@@ -30,8 +30,8 @@ struct fwnode_handle;
+ #define CTIAPPSET		0x014
+ #define CTIAPPCLEAR		0x018
+ #define CTIAPPPULSE		0x01C
+-#define CTIINEN(n)		(0x020 + (4 * n))
+-#define CTIOUTEN(n)		(0x0A0 + (4 * n))
++#define CTIINEN			0x020
++#define CTIOUTEN		0x0A0
+ #define CTITRIGINSTATUS		0x130
+ #define CTITRIGOUTSTATUS	0x134
+ #define CTICHINSTATUS		0x138
+@@ -217,8 +217,6 @@ int cti_enable(struct coresight_device *csdev, enum cs_mode mode,
+ int cti_disable(struct coresight_device *csdev, struct coresight_path *path);
+ void cti_write_all_hw_regs(struct cti_drvdata *drvdata);
+ void cti_write_intack(struct device *dev, u32 ackval);
+-void cti_write_single_reg(struct cti_drvdata *drvdata, int offset, u32 value);
+-u32 cti_read_single_reg(struct cti_drvdata *drvdata, int offset);
+ int cti_channel_trig_op(struct device *dev, enum cti_chan_op op,
+ 			enum cti_trig_dir direction, u32 channel_idx,
+ 			u32 trigger_idx);
+@@ -231,6 +229,46 @@ struct coresight_platform_data *
+ coresight_cti_get_platform_data(struct device *dev);
+ const char *cti_plat_get_node_name(struct fwnode_handle *fwnode);
+ 
++static inline void __iomem *__reg_addr(struct cti_drvdata *drvdata,
++				       u32 off, u32 index)
++{
++	return drvdata->base + off + index * sizeof(u32);
++}
++
++#define reg_addr(drvdata, off)		__reg_addr((drvdata), (off), 0)
++#define reg_index_addr(drvdata, off, i)	__reg_addr((drvdata), (off), (i))
++
++static inline u32 cti_read_single_reg_index(struct cti_drvdata *drvdata,
++					    u32 off, u32 index)
++{
++	u32 val;
++
++	CS_UNLOCK(drvdata->base);
++	val = readl_relaxed(reg_index_addr(drvdata, off, index));
++	CS_LOCK(drvdata->base);
++
++	return val;
++}
++
++static inline u32 cti_read_single_reg(struct cti_drvdata *drvdata, u32 off)
++{
++	return cti_read_single_reg_index(drvdata, off, 0);
++}
++
++static inline void cti_write_single_reg_index(struct cti_drvdata *drvdata,
++					      u32 off, u32 index, u32 value)
++{
++	CS_UNLOCK(drvdata->base);
++	writel_relaxed(value, reg_index_addr(drvdata, off, index));
++	CS_LOCK(drvdata->base);
++}
++
++static inline void cti_write_single_reg(struct cti_drvdata *drvdata,
++					u32 off, u32 value)
++{
++	cti_write_single_reg_index(drvdata, off, 0, value);
++}
++
+ /* Check if a cti device is enabled */
+ static inline bool cti_is_active(struct cti_config *cfg)
+ {
+diff --git a/drivers/hwtracing/coresight/coresight-priv.h b/drivers/hwtracing/coresight/coresight-priv.h
+index dddac946659f..cb4736324c04 100644
+--- a/drivers/hwtracing/coresight/coresight-priv.h
++++ b/drivers/hwtracing/coresight/coresight-priv.h
+@@ -58,6 +58,7 @@ struct cs_pair_attribute {
+ struct cs_off_attribute {
+ 	struct device_attribute attr;
+ 	u32 off;
++	u32 index;
+ };
+ 
+ ssize_t coresight_simple_show32(struct device *_dev, struct device_attribute *attr, char *buf);
+@@ -67,7 +68,8 @@ ssize_t coresight_simple_show_pair(struct device *_dev, struct device_attribute
+ 	(&((struct cs_off_attribute[]) {				\
+ 	   {								\
+ 		__ATTR(name, 0444, coresight_simple_show32, NULL),	\
+-		offset							\
++		offset,							\
++		0							\
+ 	   }								\
+ 	})[0].attr.attr)
+ 
+-- 
+2.56.1
+

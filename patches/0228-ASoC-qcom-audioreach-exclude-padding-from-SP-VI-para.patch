@@ -1,0 +1,36 @@
+From 2fac95d0ad21e53808b6e4df441c40e9386149cd Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 3 Dec 2026 17:18:46 +0100
+Subject: [PATCH 228/337] ASoC: qcom: audioreach: exclude padding from SP VI
+ parameter sizes
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 6695aa384b3c..1ea869e2d95f 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -2024,7 +2024,7 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	param_data->module_instance_id = module->instance_id;
+ 	param_data->error_code = 0;
+ 	param_data->param_id = PARAM_ID_SP_VI_OP_MODE_CFG;
+-	param_data->param_size = op_sz - APM_MODULE_PARAM_DATA_SIZE;
++	param_data->param_size = sizeof(op_cfg->cfg) + num_speakers * sizeof(u32);
+ 
+ 	/* The DSP calls this field num_speakers for the VI module */
+ 	op_cfg->cfg.num_channels = num_speakers;
+@@ -2057,7 +2057,7 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	param_data->module_instance_id = module->instance_id;
+ 	param_data->error_code = 0;
+ 	param_data->param_id = PARAM_ID_SP_VI_EX_MODE_CFG;
+-	param_data->param_size = ex_sz - APM_MODULE_PARAM_DATA_SIZE;
++	param_data->param_size = sizeof(ex_cfg->cfg);
+ 
+ 	ex_cfg->cfg.factory_mode = 0;
+ 
+-- 
+2.56.1
+

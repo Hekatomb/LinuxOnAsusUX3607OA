@@ -1,0 +1,30 @@
+From 1be5643bb3a81cc0f660d260d467528ab7dcebb2 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:16:24 +0530
+Subject: [PATCH 332/337] arm64: defconfig: Enable Qualcomm AV1E video encoder
+
+Enable the driver for the AV1E hardware AV1 encoder found on Qualcomm
+Glymur SoCs, used on the Glymur CRD. The AV1E clock controller it needs
+is already enabled by default on ARCH_QCOM.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Acked-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+---
+ arch/arm64/configs/defconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/configs/defconfig b/arch/arm64/configs/defconfig
+index 7b4985b29b21..543e3585de60 100644
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -941,6 +941,7 @@ CONFIG_VIDEO_IMX_MIPI_CSIS=m
+ CONFIG_VIDEO_IMX8_ISI=m
+ CONFIG_VIDEO_IMX8_ISI_M2M=y
+ CONFIG_VIDEO_IMX8_JPEG=m
++CONFIG_VIDEO_QCOM_AV1E=m
+ CONFIG_VIDEO_QCOM_CAMSS=m
+ CONFIG_VIDEO_QCOM_IRIS=m
+ CONFIG_VIDEO_QCOM_VENUS=m
+-- 
+2.56.1
+

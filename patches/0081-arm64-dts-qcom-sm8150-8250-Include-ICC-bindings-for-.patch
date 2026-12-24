@@ -1,0 +1,39 @@
+From 5f05bae106bfcd363fc42e2619baccd0fae7f9b9 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 24 Dec 2026 00:41:13 +0100
+Subject: [PATCH 081/337] arm64: dts: qcom: sm8150/8250: Include ICC bindings
+ for Adreno SMMU bandwidth voting
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ arch/arm64/boot/dts/qcom/sm8150.dtsi | 1 +
+ arch/arm64/boot/dts/qcom/sm8250.dtsi | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150.dtsi b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+index 293fcbacff34..6c840df0f5d2 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+@@ -16,6 +16,7 @@
+ #include <dt-bindings/clock/qcom,gcc-sm8150.h>
+ #include <dt-bindings/clock/qcom,gpucc-sm8150.h>
+ #include <dt-bindings/clock/qcom,videocc-sm8150.h>
++#include <dt-bindings/interconnect/qcom,icc.h>
+ #include <dt-bindings/interconnect/qcom,osm-l3.h>
+ #include <dt-bindings/interconnect/qcom,sm8150.h>
+ #include <dt-bindings/clock/qcom,sm8150-camcc.h>
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+index f415da478c99..919b37f1511f 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -12,6 +12,7 @@
+ #include <dt-bindings/dma/qcom-gpi.h>
+ #include <dt-bindings/firmware/qcom,scm.h>
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interconnect/qcom,icc.h>
+ #include <dt-bindings/interconnect/qcom,osm-l3.h>
+ #include <dt-bindings/interconnect/qcom,sm8250.h>
+ #include <dt-bindings/mailbox/qcom-ipcc.h>
+-- 
+2.56.1
+

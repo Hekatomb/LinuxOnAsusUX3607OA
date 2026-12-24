@@ -1,0 +1,116 @@
+From 3acccd112e4950a8417283b456e4d92819e6723f Mon Sep 17 00:00:00 2001
+From: Mayank Rungta <mrungta@google.com>
+Date: Wed, 16 Dec 2026 18:23:37 +0000
+Subject: [PATCH 011/337] watchdog: qcom: Register pretimeout interrupt as NMI
+
+When a system is completely unresponsive due to an interrupt storm or
+deadlocked CPU cores with standard interrupts disabled, a standard
+watchdog pretimeout bark interrupt will fail to execute, preventing the
+pretimeout governor from capturing CPU backtraces before the hardware
+reset bite.
+
+Attempt to request and enable the Qualcomm watchdog pretimeout bark
+interrupt as an NMI (or pseudo-NMI). If NMI registration is not
+supported on the platform (e.g. pseudo-NMIs are disabled), gracefully
+fall back to a standard interrupt.
+
+There is currently no safe way to synchronously disable an NMI, so
+there is no safe way to remove the watchdog device or unload the loaded
+module once the NMI is enabled. Make the driver non-removable (via
+builtin_platform_driver() and suppress_bind_attrs) while keeping it
+buildable as a loadable module. Although this also makes the driver
+non-removable when falling back to a standard IRQ, this is acceptable
+in practice because qcom-wdt drives a fixed (non-hotpluggable) SoC
+watchdog expected to remain bound for the lifetime of the system, with
+no production use case for unloading it.
+
+Register the interrupt at the end of probe after
+devm_watchdog_register_device() so there is no failure path after
+request_nmi(), and use plain request_irq() in the fallback path for
+symmetry. Set watchdog_stop_on_unregister() and stop the hardware
+counter if it was already running at boot so a probe failure in the
+fallback request_irq() does not leave an unmonitored watchdog running.
+
+Signed-off-by: Mayank Rungta <mrungta@google.com>
+---
+ drivers/watchdog/qcom-wdt.c | 36 +++++++++++++++++++++++++++++-------
+ 1 file changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/watchdog/qcom-wdt.c b/drivers/watchdog/qcom-wdt.c
+index d14b9c489069..430ddf4abe0d 100644
+--- a/drivers/watchdog/qcom-wdt.c
++++ b/drivers/watchdog/qcom-wdt.c
+@@ -260,7 +260,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
+ 	struct device_node *np = dev->of_node;
+ 	const struct qcom_wdt_match_data *data;
+ 	u32 percpu_offset;
+-	int irq, ret;
++	int irq = 0, ret;
+ 	struct clk *clk;
+ 
+ 	data = of_device_get_match_data(dev);
+@@ -319,11 +319,6 @@ static int qcom_wdt_probe(struct platform_device *pdev)
+ 		if (irq < 0 && irq != -ENXIO)
+ 			return irq;
+ 		if (irq > 0) {
+-			ret = devm_request_irq(dev, irq, qcom_wdt_isr, 0,
+-					       "wdt_bark", &wdt->wdd);
+-			if (ret)
+-				return ret;
+-
+ 			wdt->wdd.info = &qcom_wdt_pt_info;
+ 			wdt->wdd.pretimeout = 1;
+ 		}
+@@ -358,11 +353,37 @@ static int qcom_wdt_probe(struct platform_device *pdev)
+ 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+ 	}
+ 
++	watchdog_stop_on_unregister(&wdt->wdd);
++
+ 	ret = devm_watchdog_register_device(dev, &wdt->wdd);
+ 	if (ret)
+ 		return ret;
+ 
+ 	platform_set_drvdata(pdev, wdt);
++
++	/*
++	 * Register the bark interrupt at the end of probe after the last
++	 * failable step: request_nmi() has no devm variant or safe synchronous
++	 * teardown once enabled. Use plain request_irq() in the fallback path
++	 * for symmetry since the driver is non-removable.
++	 */
++	if (irq > 0) {
++		ret = request_nmi(irq, qcom_wdt_isr, IRQF_NO_AUTOEN,
++				  "wdt_bark", &wdt->wdd);
++		if (ret) {
++			/* Fallback to normal interrupt if NMI not supported */
++			ret = request_irq(irq, qcom_wdt_isr, 0,
++					  "wdt_bark", &wdt->wdd);
++			if (ret) {
++				if (watchdog_hw_running(&wdt->wdd))
++					qcom_wdt_stop(&wdt->wdd);
++				return ret;
++			}
++		} else {
++			enable_nmi(irq);
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -407,9 +428,10 @@ static struct platform_driver qcom_watchdog_driver = {
+ 		.name		= KBUILD_MODNAME,
+ 		.of_match_table	= qcom_wdt_of_table,
+ 		.pm		= &qcom_wdt_pm_ops,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+-module_platform_driver(qcom_watchdog_driver);
++builtin_platform_driver(qcom_watchdog_driver);
+ 
+ MODULE_DESCRIPTION("QCOM KPSS Watchdog Driver");
+ MODULE_LICENSE("GPL v2");
+-- 
+2.56.1
+

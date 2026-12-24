@@ -1,0 +1,105 @@
+From 90607ebb17baff34e291f99d911b8cb86a4f8aa1 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Wed, 16 Dec 2026 08:03:19 +0000
+Subject: [PATCH 221/337] ASoC: qcom: x1e80100: carry WSA VI feedback on the
+ WSA Playback BE link
+
+Speaker protection needs the WSA V/I sense capture running whenever the
+speakers play.
+
+Set multi_direction_codecs on the WSA Playback link so it can carry the
+VI codec DAIs, with a params fixup for their 8 kHz, 32-bit format. The
+core's capture stream events for such links power the VI widgets.
+Nothing changes until the DT adds the VI DAIs to the link.
+
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Link: https://lore.kernel.org/r/20261216080323.19893-22-srinivas.kandagatla@oss.qualcomm.com
+---
+ sound/soc/qcom/x1e80100.c | 50 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+index c927672eaede..e3bf5a1d2ac9 100644
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -6,6 +6,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/soundwire/sdw.h>
+ #include <sound/pcm.h>
++#include <sound/pcm_params.h>
+ #include <sound/jack.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+@@ -85,6 +86,28 @@ static void x1e80100_snd_exit(struct snd_soc_pcm_runtime *rtd)
+ 	data->jack_setup = false;
+ }
+ 
++/* VI codec DAIs on the WSA playback link run at 8 kHz, 2 ch, S32_LE */
++static int x1e80100_wsa_vi_params_fixup(struct snd_soc_pcm_runtime *rtd,
++					struct snd_pcm_hw_params *params,
++					int stream)
++{
++	struct snd_interval *rate =
++		hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_interval *channels =
++		hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
++	struct snd_mask *fmt =
++		hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++
++	if (stream != SNDRV_PCM_STREAM_CAPTURE)
++		return 0;
++
++	rate->min = rate->max = 8000;
++	channels->min = channels->max = 2;
++	snd_mask_none(fmt);
++	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
++	return 0;
++}
++
+ static int x1e80100_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 				     struct snd_pcm_hw_params *params)
+ {
+@@ -181,6 +204,20 @@ static const struct snd_soc_ops x1e80100_be_ops = {
+ 	.prepare = x1e80100_snd_prepare,
+ };
+ 
++/* True if any codec DAI on this link has a capture stream (i.e. VI feedback). */
++static bool x1e80100_link_has_vi_codec(struct snd_soc_dai_link *link)
++{
++	int i;
++
++	for (i = 0; i < link->num_codecs; i++) {
++		const char *name = link->codecs[i].dai_name;
++
++		if (name && !strcmp(name, "VI"))
++			return true;
++	}
++	return false;
++}
++
+ static void x1e80100_add_be_ops(struct snd_soc_card *card)
+ {
+ 	struct snd_soc_dai_link *link;
+@@ -193,6 +230,19 @@ static void x1e80100_add_be_ops(struct snd_soc_card *card)
+ 			link->be_hw_params_fixup = x1e80100_be_hw_params_fixup;
+ 			link->ops = &x1e80100_be_ops;
+ 		}
++
++		/*
++		 * WSA and WSA2 playback links also carry the VI codec DAIs
++		 * when DT wires them in. Only advertise multi_direction_codecs
++		 * then, so stock setups without VI feedback do not pay the
++		 * extra TX startup/prepare path.
++		 */
++		if ((link->id == WSA_CODEC_DMA_RX_0 || link->id == WSA_CODEC_DMA_RX_1) &&
++		    x1e80100_link_has_vi_codec(link)) {
++			link->multi_direction_codecs = 1;
++			link->multi_direction_params_fixup =
++				x1e80100_wsa_vi_params_fixup;
++		}
+ 	}
+ }
+ 
+-- 
+2.56.1
+

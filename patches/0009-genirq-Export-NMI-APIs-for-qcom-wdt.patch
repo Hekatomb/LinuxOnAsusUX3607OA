@@ -1,0 +1,42 @@
+From 8865b3150adfa72424a9953f1da2750e5c6ac515 Mon Sep 17 00:00:00 2001
+From: Mayank Rungta <mrungta@google.com>
+Date: Wed, 16 Dec 2026 18:23:35 +0000
+Subject: [PATCH 009/337] genirq: Export NMI APIs for qcom-wdt
+
+Currently, request_nmi() and enable_nmi() are restricted to built-in
+kernel code because they are not exported.
+
+Export request_nmi() with EXPORT_SYMBOL_FOR_MODULES() restricted to the
+qcom-wdt module so only explicitly allowlisted modules can promote an
+interrupt to an NMI. Export enable_nmi() with EXPORT_SYMBOL_GPL(), as it
+is a thin wrapper around the already-exported enable_irq() and cannot be
+used to enable an NMI without request_nmi().
+
+Signed-off-by: Mayank Rungta <mrungta@google.com>
+---
+ kernel/irq/manage.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/kernel/irq/manage.c b/kernel/irq/manage.c
+index 365cf3bd2573..9e7a6b408021 100644
+--- a/kernel/irq/manage.c
++++ b/kernel/irq/manage.c
+@@ -834,6 +834,7 @@ void enable_nmi(unsigned int irq)
+ {
+ 	enable_irq(irq);
+ }
++EXPORT_SYMBOL_GPL(enable_nmi);
+ 
+ static int set_irq_wake_real(unsigned int irq, unsigned int on)
+ {
+@@ -2352,6 +2353,7 @@ int request_nmi(unsigned int irq, irq_handler_t handler,
+ 
+ 	return retval;
+ }
++EXPORT_SYMBOL_FOR_MODULES(request_nmi, "qcom-wdt");
+ 
+ void enable_percpu_irq(unsigned int irq, unsigned int type)
+ {
+-- 
+2.56.1
+

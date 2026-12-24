@@ -1,0 +1,97 @@
+From a42b7e10982d194aaa4f044fae52fd6c40e60362 Mon Sep 17 00:00:00 2001
+From: Daniel Lezcano <daniel.lezcano@oss.qualcomm.com>
+Date: Thu, 19 Nov 2026 10:46:43 +0100
+Subject: [PATCH 044/337] thermal: core: Add thermal zone device reference
+ helpers
+
+Add private thermal_zone_device_get() and thermal_zone_device_put()
+helpers around the embedded device reference count. Document that callers
+must protect the zone pointer when acquiring a reference and that a
+reference protects lifetime, not operational availability.
+
+Use the helpers in thermal_zone_get_by_id() and its scoped cleanup class
+to keep reference acquisition and release within the thermal core
+abstraction. Preserve the existing reference ownership and teardown
+behavior.
+
+Signed-off-by: Daniel Lezcano <daniel.lezcano@oss.qualcomm.com>
+---
+ drivers/thermal/thermal_core.c | 35 ++++++++++++++++++++++++++++++----
+ drivers/thermal/thermal_core.h |  5 ++++-
+ 2 files changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/thermal/thermal_core.c b/drivers/thermal/thermal_core.c
+index e8d4da0aeac3..02c2c08077bf 100644
+--- a/drivers/thermal/thermal_core.c
++++ b/drivers/thermal/thermal_core.c
+@@ -698,6 +698,35 @@ int for_each_thermal_zone(int (*cb)(struct thermal_zone_device *, void *),
+ 	return 0;
+ }
+ 
++/**
++ * thermal_zone_device_get() - acquire a thermal zone device reference
++ * @tz: thermal zone device, or NULL
++ *
++ * The caller must protect @tz against concurrent destruction, for example
++ * by holding an existing reference or thermal_list_lock. The reference
++ * protects the zone's lifetime, not its operational availability.
++ *
++ * Return: @tz, or NULL if @tz is NULL.
++ */
++struct thermal_zone_device *
++thermal_zone_device_get(struct thermal_zone_device *tz)
++{
++	if (tz)
++		get_device(&tz->device);
++
++	return tz;
++}
++
++/**
++ * thermal_zone_device_put() - release a thermal zone device reference
++ * @tz: thermal zone device, or NULL
++ */
++void thermal_zone_device_put(struct thermal_zone_device *tz)
++{
++	if (tz)
++		put_device(&tz->device);
++}
++
+ struct thermal_zone_device *thermal_zone_get_by_id(int id)
+ {
+ 	struct thermal_zone_device *tz;
+@@ -705,10 +734,8 @@ struct thermal_zone_device *thermal_zone_get_by_id(int id)
+ 	guard(mutex)(&thermal_list_lock);
+ 
+ 	list_for_each_entry(tz, &thermal_tz_list, node) {
+-		if (tz->id == id) {
+-			get_device(&tz->device);
+-			return tz;
+-		}
++		if (tz->id == id)
++			return thermal_zone_device_get(tz);
+ 	}
+ 
+ 	return NULL;
+diff --git a/drivers/thermal/thermal_core.h b/drivers/thermal/thermal_core.h
+index 7ef7c6cab437..7b91717d9d74 100644
+--- a/drivers/thermal/thermal_core.h
++++ b/drivers/thermal/thermal_core.h
+@@ -211,10 +211,13 @@ int for_each_thermal_cooling_device(int (*cb)(struct thermal_cooling_device *,
+ int for_each_thermal_governor(int (*cb)(struct thermal_governor *, void *),
+ 			      void *thermal_governor);
+ 
++struct thermal_zone_device *thermal_zone_device_get(struct thermal_zone_device *tz);
++void thermal_zone_device_put(struct thermal_zone_device *tz);
++
+ struct thermal_zone_device *thermal_zone_get_by_id(int id);
+ 
+ DEFINE_CLASS(thermal_zone_get_by_id, struct thermal_zone_device *,
+-	     if (_T) put_device(&_T->device), thermal_zone_get_by_id(id), int id)
++	     thermal_zone_device_put(_T), thermal_zone_get_by_id(id), int id)
+ 
+ static inline bool cdev_is_power_actor(struct thermal_cooling_device *cdev)
+ {
+-- 
+2.56.1
+

@@ -1,0 +1,122 @@
+From 9bf6824e6ac5c031a680d6f073e479912c00a28a Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 14 Dec 2026 14:22:05 +0100
+Subject: [PATCH 146/337] arm64: dts: qcom: glymur-asus-zenbook-a16: Add PMIC
+ die temperature ADC channels
+
+---
+ .../qcom/glymur-asus-zenbook-a16-ux3607oa.dts | 84 +++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+index b5123aaf77ad..251be6df8245 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+@@ -868,6 +868,53 @@ &pmk8850_rtc {
+ 	qcom,no-alarm;
+ };
+ 
++/* A16 ADC test. Leave all alarm thresholds and thermal consumers unchanged. */
++&spmi_bus0 {
++	pmic@0 {
++		pmk8850_vadc: adc@9000 {
++			compatible = "qcom,spmi-adc5-gen4";
++			reg = <0x9000>, <0x9100>;
++			interrupts = <0x0 0x90 0x1 IRQ_TYPE_EDGE_RISING>,
++				     <0x0 0x91 0x1 IRQ_TYPE_EDGE_RISING>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			#io-channel-cells = <1>;
++			#thermal-sensor-cells = <1>;
++
++			/* Gen4 channel = (bus << 13) | (SID << 8) | DIE_TEMP (3). */
++			channel@3 {
++				reg = <0x3>;
++				label = "pmk8850_die_temp";
++			};
++
++			channel@203 {
++				reg = <0x203>;
++				label = "pmcx0102_c_e0_die_temp";
++			};
++
++			channel@303 {
++				reg = <0x303>;
++				label = "pmcx0102_d_e0_die_temp";
++			};
++
++			channel@403 {
++				reg = <0x403>;
++				label = "pm_e_e0_die_temp";
++			};
++
++			channel@2203 {
++				reg = <0x2203>;
++				label = "pmcx0102_c_e1_die_temp";
++			};
++
++			channel@2303 {
++				reg = <0x2303>;
++				label = "pmcx0102_d_e1_die_temp";
++			};
++		};
++	};
++};
++
+ &remoteproc_adsp {
+ 	firmware-name = "qcom/glymur/ASUSTeK/UX3607OA/qcadsp8480.mbn",
+ 			"qcom/glymur/ASUSTeK/UX3607OA/adsp_dtbs.elf";
+@@ -897,6 +944,22 @@ &smb2370_k_e2_eusb2_repeater {
+ 	vdd3-supply = <&vreg_l7b_e0>;
+ };
+ 
++&spmi_bus0 {
++	pmcx0102_e_e0: pmic@4 {
++		compatible = "qcom,pmcx0102", "qcom,spmi-pmic";
++		reg = <0x4 SPMI_USID>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		pmcx0102_e_e0_temp_alarm: temp-alarm@a00 {
++			compatible = "qcom,spmi-temp-alarm";
++			reg = <0xa00>;
++			interrupts = <0x4 0xa 0x0 IRQ_TYPE_EDGE_BOTH>;
++			#thermal-sensor-cells = <0>;
++		};
++	};
++};
++
+ &swr0 {
+ 	status = "okay";
+ 
+@@ -973,6 +1036,27 @@ &tcsr {
+ 	vdda-refgen4-1p2-supply = <&vreg_l4f_e1>;
+ };
+ 
++&thermal_zones {
++	pmcx0102-e0-thermal {
++		polling-delay-passive = <100>;
++		thermal-sensors = <&pmcx0102_e_e0_temp_alarm>;
++
++		trips {
++			trip0 {
++				temperature = <95000>;
++				hysteresis = <0>;
++				type = "passive";
++			};
++
++			trip1 {
++				temperature = <115000>;
++				hysteresis = <0>;
++				type = "critical";
++			};
++		};
++	};
++};
++
+ &tlmm {
+ 	gpio-reserved-ranges = <4 4>, /* EC Secure I3C */
+ 			       <10 2>, /* OOB UART */
+-- 
+2.56.1
+

@@ -1,0 +1,49 @@
+From e2ae922ea9b772626cea6de59ce7bfe7d6c8ec7d Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Wed, 9 Dec 2026 11:31:14 +0100
+Subject: [PATCH 072/337] PCI: qcom: Preserve reference temperature on failed
+ recalibration
+
+---
+ drivers/pci/controller/dwc/pcie-qcom.c | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index f1004a27493d..142e0889bdd8 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1898,7 +1898,7 @@ static void qcom_pcie_recalib_work(struct work_struct *work)
+ 	bool drifted = false;
+ 	unsigned int i;
+ 	u16 lnkctl2;
+-	int temp, ret;
++	int temp, ret, step_ret;
+ 
+ 	if (!port || !port->subordinate)
+ 		goto rearm;
+@@ -1935,9 +1935,9 @@ static void qcom_pcie_recalib_work(struct work_struct *work)
+ 		 * link has nothing to recalibrate.
+ 		 */
+ 		if (speed >= PCIE_SPEED_8_0GT) {
+-			ret = pcie_set_target_speed(port, PCIE_SPEED_2_5GT, true);
+-			if (ret)
+-				dev_err(dev, "Failed to step down the link speed: %d\n", ret);
++			step_ret = pcie_set_target_speed(port, PCIE_SPEED_2_5GT, true);
++			if (step_ret)
++				dev_err(dev, "Failed to step down the link speed: %d\n", step_ret);
+ 
+ 			/*
+ 			 * The device below may not be able to train to the
+@@ -1947,6 +1947,9 @@ static void qcom_pcie_recalib_work(struct work_struct *work)
+ 			ret = pcie_set_target_speed(port, speed, true);
+ 			if (ret && ret != -EAGAIN)
+ 				dev_err(dev, "Failed to restore the link speed: %d\n", ret);
++
++			if (step_ret || (ret && ret != -EAGAIN))
++				break;
+ 		}
+ 
+ 		/*
+-- 
+2.56.1
+

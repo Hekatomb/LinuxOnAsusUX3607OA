@@ -1,0 +1,226 @@
+From fa4e1133dde8099d1e65b50819cddcf58155e909 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Wed, 16 Dec 2026 08:03:18 +0000
+Subject: [PATCH 220/337] ASoC: qcom: audioreach: add speaker protection
+ calibration state control
+
+Add a read-only "Speaker Protection Calibration State" control with
+each speaker's last calibration state, so userspace can follow a run.
+
+[Local integration: keep the existing GPR teardown order. Retain the
+start count on a failed graph stop and abort VI calibration only on a
+successful stop or on close.]
+
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Link: https://lore.kernel.org/r/20261216080323.19893-21-srinivas.kandagatla@oss.qualcomm.com
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 30 +++++++++++++
+ sound/soc/qcom/qdsp6/audioreach.h |  2 +
+ sound/soc/qcom/qdsp6/q6apm.c      | 13 +++++-
+ sound/soc/qcom/qdsp6/topology.c   | 74 +++++++++++++++++++++++++++++++
+ 4 files changed, 118 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index ecf2910d4487..492e8b0965c9 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -1729,6 +1729,21 @@ int audioreach_get_sp_vi_t0(long *vals, unsigned int count)
+ }
+ EXPORT_SYMBOL_GPL(audioreach_get_sp_vi_t0);
+ 
++/* Latest calibration state per speaker, 0 before any event */
++int audioreach_get_sp_vi_cal_state(long *vals, unsigned int count)
++{
++	unsigned int i;
++
++	guard(mutex)(&sp_vi_r0_lock);
++
++	count = min(count, MAX_SP_VI_SPEAKERS);
++	for (i = 0; i < count; i++)
++		vals[i] = sp_vi_r0.last_state[i];
++
++	return count;
++}
++EXPORT_SYMBOL_GPL(audioreach_get_sp_vi_cal_state);
++
+ int audioreach_set_sp_vi_r0t0(struct device *dev, const long *vals, unsigned int count)
+ {
+ 	struct sp_vi_r0t0_cfg new = {};
+@@ -1819,6 +1834,8 @@ void audioreach_vi_calibration_event(struct device *dev,
+ 		for (i = 0; i < num_ch; i++) {
+ 			u32 state = cali->cali_param[i].state;
+ 
++			sp_vi_r0.last_state[i] = state;
++
+ 			if (sp_vi_cali_state_is_failure(state))
+ 				success = false;
+ 			else if (!sp_vi_cali_state_is_terminal(state))
+@@ -1891,6 +1908,19 @@ void audioreach_vi_calibration_event(struct device *dev,
+ 		audioreach_sp_finish_calibration();
+ }
+ 
++/* A run cut short never reports a final state, close it out */
++void audioreach_vi_calibration_abort(struct device *dev)
++{
++	if (!audioreach_sp_close_vi_run(dev))
++		return;
++
++	dev_info(dev, "VI calibration aborted: graph stopped before the DSP finished\n");
++
++	/* Edge-triggered: the mode auto-returns to Normal on abort too. */
++	audioreach_sp_finish_calibration();
++}
++EXPORT_SYMBOL_GPL(audioreach_vi_calibration_abort);
++
+ static int audioreach_speaker_protection(struct q6apm_graph *graph,
+ 					 const struct audioreach_module *module,
+ 					 const struct audioreach_module_config *mcfg)
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index cdb4de08ef50..7ce8ba4c4a85 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -1145,11 +1145,13 @@ int audioreach_set_sp_vi_r0t0(struct device *dev, const long *vals, unsigned int
+ int audioreach_sp_register_speaker_map(struct thermal_zone_device * const *tzs,
+ 				       unsigned int num);
+ int audioreach_get_sp_vi_t0(long *vals, unsigned int count);
++int audioreach_get_sp_vi_cal_state(long *vals, unsigned int count);
+ int audioreach_add_sp_telemetry_controls(struct snd_soc_component *component);
+ void audioreach_vi_calibration_event(struct device *dev,
+ 				     const struct event_id_vi_per_spkr_calibration *cali,
+ 				     u32 num_ch);
+ void audioreach_sp_shutdown(void);
++void audioreach_vi_calibration_abort(struct device *dev);
+ int audioreach_compr_set_param(struct q6apm_graph *graph,
+ 			       const struct audioreach_module_config *mcfg);
+ int audioreach_setup_push_pull(struct q6apm_graph *graph, phys_addr_t bphys,
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 12d00dc5b584..68a51349aa43 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -818,10 +818,19 @@ struct q6apm_graph *q6apm_graph_open(struct device *dev, q6apm_cb cb,
+ }
+ EXPORT_SYMBOL_GPL(q6apm_graph_open);
+ 
++static void q6apm_graph_abort_vi_calibration(struct q6apm_graph *graph)
++{
++	if (q6apm_find_module_by_mid(graph, MODULE_ID_SPEAKER_PROTECTION_VI))
++		audioreach_vi_calibration_abort(graph->dev);
++}
++
+ int q6apm_graph_close(struct q6apm_graph *graph)
+ {
+ 	struct audioreach_graph *ar_graph = graph->ar_graph;
+ 
++	/* Covers a graph closed without ever being started, e.g. on prepare failure */
++	q6apm_graph_abort_vi_calibration(graph);
++
+ 	gpr_free_port(graph->port);
+ 
+ 	graph->ar_graph = NULL;
+@@ -869,8 +878,10 @@ int q6apm_graph_stop(struct q6apm_graph *graph)
+ 	}
+ 
+ 	ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
+-	if (!ret)
++	if (!ret) {
+ 		ar_graph->start_count = 0;
++		q6apm_graph_abort_vi_calibration(graph);
++	}
+ 
+ 	return ret;
+ }
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index a5468d1c252f..966b7c08b8db 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -1545,6 +1545,57 @@ static int audioreach_get_sp_t0(struct snd_kcontrol *kcontrol,
+ 	return 0;
+ }
+ 
++/* Last calibration state per speaker (enum vi_calibration_state) */
++static int audioreach_info_sp_cal_state(struct snd_kcontrol *kcontrol,
++					struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = MAX_SP_VI_SPEAKERS;
++	uinfo->value.integer.min = VI_CALIBRATION_STATE_INCORRECT_OP_MODE;
++	uinfo->value.integer.max = VI_CALIBRATION_STATE_LOW_VI;
++
++	return 0;
++}
++
++static int audioreach_get_sp_cal_state(struct snd_kcontrol *kcontrol,
++				       struct snd_ctl_elem_value *ucontrol)
++{
++	audioreach_get_sp_vi_cal_state(ucontrol->value.integer.value,
++				       MAX_SP_VI_SPEAKERS);
++
++	return 0;
++}
++
++static int audioreach_info_sp_calibrate(struct snd_kcontrol *kcontrol,
++					struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
++	uinfo->count = 1;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = 1;
++
++	return 0;
++}
++
++static int audioreach_get_sp_calibrate(struct snd_kcontrol *kcontrol,
++				       struct snd_ctl_elem_value *ucontrol)
++{
++	/* Trigger reads back as 0 so alsactl restore of a stored value is
++	 * a no-op; writing 1 arms a single calibration run.
++	 */
++	ucontrol->value.integer.value[0] = 0;
++	return 0;
++}
++
++static int audioreach_put_sp_calibrate(struct snd_kcontrol *kcontrol,
++				       struct snd_ctl_elem_value *ucontrol)
++{
++	if (!ucontrol->value.integer.value[0])
++		return 0;
++
++	return audioreach_trigger_sp_calibration() ? : 1;
++}
++
+ static const struct snd_kcontrol_new audioreach_sp_telemetry_controls[] = {
+ 	{
+ 		.iface	= SNDRV_CTL_ELEM_IFACE_MIXER,
+@@ -1554,6 +1605,29 @@ static const struct snd_kcontrol_new audioreach_sp_telemetry_controls[] = {
+ 		.info	= audioreach_info_sp_t0,
+ 		.get	= audioreach_get_sp_t0,
+ 	},
++	{
++		.iface	= SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name	= "Speaker Protection Calibration State",
++		.access	= SNDRV_CTL_ELEM_ACCESS_READ |
++			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
++		.info	= audioreach_info_sp_cal_state,
++		.get	= audioreach_get_sp_cal_state,
++	},
++	{
++		/*
++		 * Write-only edge trigger.  Writing 1 arms a calibration run
++		 * for the next (or current) WSA playback graph; the mode
++		 * returns to Normal on its own once the DSP reports terminal
++		 * state, on graph abort, or on the watchdog timeout.
++		 */
++		.iface	= SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name	= "Speaker Protection Calibrate",
++		.access	= SNDRV_CTL_ELEM_ACCESS_READWRITE |
++			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
++		.info	= audioreach_info_sp_calibrate,
++		.get	= audioreach_get_sp_calibrate,
++		.put	= audioreach_put_sp_calibrate,
++	},
+ };
+ 
+ /* Kept apart from the topology SP controls, so FEs have them without it */
+-- 
+2.56.1
+

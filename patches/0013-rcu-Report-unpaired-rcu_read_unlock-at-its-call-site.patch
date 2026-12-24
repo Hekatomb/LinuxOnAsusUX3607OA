@@ -1,0 +1,105 @@
+From 065ea45a522ed86dc7555b8d64490d1981a294f1 Mon Sep 17 00:00:00 2001
+From: Sanxchep Sharma <sanxchep@gmail.com>
+Date: Sat, 19 Dec 2026 16:48:42 +0100
+Subject: [PATCH 013/337] rcu: Report unpaired rcu_read_unlock() at its call
+ site
+
+An unpaired rcu_read_unlock() drives ->rcu_read_lock_nesting negative.
+__rcu_read_unlock() already checks for this, but only under
+CONFIG_PROVE_LOCKING, which distribution kernels disable.  Without it
+nothing notices until a later scheduling-clock interrupt or
+expedited-grace-period IPI happens to sample the counter.  By then the
+offending call site is long gone: the warnings show only the
+interrupted task and whatever it is doing at that time.  On the machine
+described in the previous commit, the warning interrupted
+systemd-logind in user space inside malloc(), and the unbalanced caller
+cannot be identified.  The report fixed by commit ee40d543e97d
+("mm/pagewalk: fix bootstopping regression from extra pte_unmap()") had
+to be bisected for the same reason.
+
+The negative count also stays in place.  Each later
+rcu_read_lock()/rcu_read_unlock() pair in that task then runs at depth
+0 or below, so those readers are invisible to RCU, and grace periods
+can end while they still hold references.
+
+Check the sign of the new count in __rcu_read_unlock() in all
+configurations.  The fast path already tests the result for zero, so
+this costs one conditional branch (a single "js" on x86-64).  When the
+count is negative, a __cold helper warns once with the task's name and
+PID, which gives a backtrace through the unbalanced caller.  The helper
+then resets the count to zero, and the normal outermost-unlock
+processing continues.
+
+If the extra unlock happens inside another reader (1 -> 0), the
+underflow is reported at that reader's own rcu_read_unlock(), so the
+backtrace names the enclosing reader, and the culprit is something it
+called.  This is still far more than is available today.
+
+The PROVE_LOCKING block keeps only its upper-bound check, because the
+lower bound is now always checked.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Sanxchep Sharma <sanxchep@gmail.com>
+---
+ kernel/rcu/tree_plugin.h | 32 ++++++++++++++++++++++++++------
+ 1 file changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/kernel/rcu/tree_plugin.h b/kernel/rcu/tree_plugin.h
+index 48fd5fa2542a..e4b13fbc25d0 100644
+--- a/kernel/rcu/tree_plugin.h
++++ b/kernel/rcu/tree_plugin.h
+@@ -418,6 +418,25 @@ void __rcu_read_lock(void)
+ }
+ EXPORT_SYMBOL_GPL(__rcu_read_lock);
+ 
++/*
++ * An rcu_read_unlock() without a matching rcu_read_lock() has driven
++ * ->rcu_read_lock_nesting negative.  Unless CONFIG_PROVE_LOCKING is set,
++ * nothing else notices this until a later scheduling-clock interrupt or
++ * expedited-grace-period IPI happens to sample the counter, by which time
++ * the offending call site is long gone.  Complain here instead, so that
++ * the backtrace names the unbalanced caller (or, if the extra unlock was
++ * nested inside another reader, the outermost reader that contains it),
++ * and clamp the count to zero: the task cannot be in a reader any more,
++ * and a negative count would otherwise block expedited grace periods.
++ */
++static int __cold rcu_read_unlock_underflow(struct task_struct *t, int rrln)
++{
++	WARN_ONCE(1, "rcu: unbalanced rcu_read_unlock() by %s/%d, nesting %d, resetting to 0\n",
++		  t->comm, t->pid, rrln);
++	rcu_preempt_depth_set(0);
++	return 0;
++}
++
+ /*
+  * Preemptible RCU implementation for rcu_read_unlock().
+  * Decrement ->rcu_read_lock_nesting.  If the result is zero (outermost
+@@ -428,18 +447,19 @@ EXPORT_SYMBOL_GPL(__rcu_read_lock);
+ void __rcu_read_unlock(void)
+ {
+ 	struct task_struct *t = current;
++	int rrln;
+ 
+ 	barrier();  // critical section before exit code.
+-	if (rcu_preempt_read_exit() == 0) {
++	rrln = rcu_preempt_read_exit();
++	if (unlikely(rrln < 0))
++		rrln = rcu_read_unlock_underflow(t, rrln);
++	if (rrln == 0) {
+ 		barrier();  // critical-section exit before .s check.
+ 		if (unlikely(READ_ONCE(t->rcu_read_unlock_special.s)))
+ 			rcu_read_unlock_special(t);
+ 	}
+-	if (IS_ENABLED(CONFIG_PROVE_LOCKING)) {
+-		int rrln = rcu_preempt_depth();
+-
+-		WARN_ON_ONCE(rrln < 0 || rrln > RCU_NEST_PMAX);
+-	}
++	if (IS_ENABLED(CONFIG_PROVE_LOCKING))
++		WARN_ON_ONCE(rcu_preempt_depth() > RCU_NEST_PMAX);
+ }
+ EXPORT_SYMBOL_GPL(__rcu_read_unlock);
+ 
+-- 
+2.56.1
+

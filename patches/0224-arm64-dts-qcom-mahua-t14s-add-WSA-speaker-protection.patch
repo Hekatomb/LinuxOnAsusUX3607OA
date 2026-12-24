@@ -1,0 +1,63 @@
+From bc88f5c3a4fa65acedfe7375a07fe6f05d96f376 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Wed, 16 Dec 2026 08:03:22 +0000
+Subject: [PATCH 224/337] arm64: dts: qcom: mahua-t14s: add WSA speaker
+ protection VI feedback
+
+Add the V/I sense DAIs of the two WSA8845 speakers, the SoundWire VI
+ports and the WSA macro VI capture DAI to the WSA Playback link, for
+speaker protection. The speakers now expose two DAIs, so give them a
+'#sound-dai-cells' of 1 and address the playback DAI explicitly.
+
+The playback-side WSA SPKR codec DAIs sit next to the speaker-
+protection VI capture-side DAIs on the same WSA Playback link. One
+MM1 playback open brings up both chains via the machine driver's
+multi_direction_codecs flag; the SP<->SP_VI control link in the
+topology handles the DSP-side pairing.
+
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Link: https://lore.kernel.org/r/20261216080323.19893-25-srinivas.kandagatla@oss.qualcomm.com
+---
+ .../dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts  | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+index ac7e1382166d..7e8503cd9a69 100644
+--- a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
++++ b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+@@ -269,8 +269,11 @@ cpu {
+ 			};
+ 
+ 			codec {
+-				sound-dai = <&left_spkr>, <&right_spkr>,
+-					    <&swr0 0>, <&lpass_wsamacro 0>;
++				sound-dai = <&left_spkr 0>, <&right_spkr 0>,
++					    <&swr0 0>, <&lpass_wsamacro 0>,
++					    <&left_spkr 1>, <&right_spkr 1>,
++					    <&swr0 12>, <&swr0 13>,
++					    <&lpass_wsamacro 2>;
+ 			};
+ 
+ 			platform {
+@@ -934,7 +937,7 @@ left_spkr: speaker@0,0 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 0>;
+ 		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "SpkrLeft";
+ 		vdd-1p8-supply = <&vreg_l15b_e0_1p8>;
+ 		vdd-io-supply = <&vreg_l18b_e0_1p2>;
+@@ -946,7 +949,7 @@ right_spkr: speaker@0,1 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 1>;
+ 		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "SpkrRight";
+ 		vdd-1p8-supply = <&vreg_l15b_e0_1p8>;
+ 		vdd-io-supply = <&vreg_l18b_e0_1p2>;
+-- 
+2.56.1
+

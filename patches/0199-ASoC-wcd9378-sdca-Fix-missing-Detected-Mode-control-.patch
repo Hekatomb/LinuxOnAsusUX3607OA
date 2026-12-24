@@ -1,0 +1,25 @@
+From 33ddc3098739d0334230fc11e4bf32bf11405115 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 30 Nov 2026 14:32:46 +0100
+Subject: [PATCH 199/337] ASoC: wcd9378-sdca: Fix missing Detected Mode control
+ initialization
+
+---
+ sound/soc/codecs/wcd9378-sdca.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/sound/soc/codecs/wcd9378-sdca.c b/sound/soc/codecs/wcd9378-sdca.c
+index 6eb803c99be8..9a17023af668 100644
+--- a/sound/soc/codecs/wcd9378-sdca.c
++++ b/sound/soc/codecs/wcd9378-sdca.c
+@@ -445,6 +445,7 @@ static struct sdca_control entity_ge35_controls[] = {
+ 	  .has_reset = true, .reset = 0,
+ 	  .label = SDCA_CTL_SELECTED_MODE_NAME },
+ 	{ .sel = 0x2, .mode = SDCA_ACCESS_MODE_RO, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .interrupt_position = 4, /* SDCA_4 = GE_DETECTED_MODE, see init_table INTMASK_1 */
+ 	  .is_volatile = true, .label = SDCA_CTL_DETECTED_MODE_NAME },
+ };
+-- 
+2.56.1
+

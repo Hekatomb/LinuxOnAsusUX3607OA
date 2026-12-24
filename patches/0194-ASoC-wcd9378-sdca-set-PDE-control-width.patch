@@ -1,0 +1,33 @@
+From 1e36d42594eaa234e44a9dcca2cbea90c271dfa6 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 12 Oct 2026 18:53:29 +0200
+Subject: [PATCH 194/337] ASoC: wcd9378-sdca: set PDE control width
+
+(cherry picked from commit 8ed9a2d3f2c774f02e0c5f7abef2e1308b4ec869)
+---
+ sound/soc/codecs/wcd9378-sdca.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/sound/soc/codecs/wcd9378-sdca.c b/sound/soc/codecs/wcd9378-sdca.c
+index efbbeb3dc721..6eb803c99be8 100644
+--- a/sound/soc/codecs/wcd9378-sdca.c
++++ b/sound/soc/codecs/wcd9378-sdca.c
+@@ -390,6 +390,7 @@ static struct sdca_pde_delay pde47_delays[] = {
+ static struct sdca_control entity_pde47_controls[] = {
+ 	{ .sel = SDCA_CTL_PDE_REQUESTED_PS, .mode = SDCA_ACCESS_MODE_RW,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8,
+ 	  .range = { .cols = 0x1, .rows = 0x2, .data = range_pde_req_ps_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .has_reset = true, .reset = 3,
+@@ -510,6 +511,7 @@ static struct sdca_pde_delay pde34_delays[] = {
+ static struct sdca_control entity_pde34_controls[] = {
+ 	{ .sel = SDCA_CTL_PDE_REQUESTED_PS, .mode = SDCA_ACCESS_MODE_RW,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8,
+ 	  .range = { .cols = 0x1, .rows = 0x2, .data = range_pde_req_ps_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .has_reset = true, .reset = 3,
+-- 
+2.56.1
+

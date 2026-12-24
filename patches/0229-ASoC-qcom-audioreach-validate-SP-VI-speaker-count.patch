@@ -1,0 +1,37 @@
+From 166c7909d8e58d9c3af7987aebd2df7e67c939c1 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 3 Dec 2026 17:52:50 +0100
+Subject: [PATCH 229/337] ASoC: qcom: audioreach: validate SP VI speaker count
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 1ea869e2d95f..d978b4c0cb66 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -2317,6 +2317,19 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 	    (module->module_id == MODULE_ID_CODEC_DMA_SOURCE &&
+ 	     audioreach_sg_contains_sp_vi(module->container ?
+ 					  module->container->sub_graph : NULL))) {
++		{
++			guard(mutex)(&sp_speaker_map_lock);
++
++			dev_info(graph->dev,
++				 "SP VI: iid=%#x channels=%u speakers=%u map=%*ph\n",
++				 module->instance_id, cfg->num_channels,
++				 sp_speaker_map.num, 4, cfg->channel_map);
++
++			if (sp_speaker_map.num &&
++			    cfg->num_channels != sp_speaker_map.num)
++				return -EINVAL;
++		}
++
+ 		sp_vi_cfg = *cfg;
+ 		sp_vi_cfg.sample_rate = 8000;
+ 		sp_vi_cfg.bit_width = 32;
+-- 
+2.56.1
+

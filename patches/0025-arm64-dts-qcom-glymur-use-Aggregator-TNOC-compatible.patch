@@ -1,0 +1,56 @@
+From fd5ea57a39cece34ebdd8b4edc18a3fd1ad20a23 Mon Sep 17 00:00:00 2001
+From: Jie Gan <jie.gan@oss.qualcomm.com>
+Date: Wed, 18 Nov 2026 15:01:46 +0800
+Subject: [PATCH 025/337] arm64: dts: qcom: glymur: use Aggregator TNOC
+ compatible
+
+The traceNoC node is the system-level Aggregator TNOC, so it must own a
+valid ATID that tags the whole aggregation path. It was marked compatible
+with "qcom,coresight-itnoc", an Interconnect TNOC, which is never assigned
+an ATID. As a result the aggregator had no trace ID and could not tag the
+merged trace.
+
+Switch the node to "qcom,coresight-tnoc", "arm,primecell" so it is
+described as the Aggregator TNOC it is and is assigned a system trace ID.
+Rename the node to "tn" and use the "apb_pclk" clock name as required by
+the Aggregator TNOC binding.
+
+The Component ID returned by the hardware is 0x00000000 instead of a
+valid AMBA Component ID, which would make the AMBA probe fail, so also add
+the "arm,primecell-periphid" property to have the AMBA bus use the
+specified peripheral ID instead of reading it from the device.
+
+Fixes: 1f7d0c42a08d ("arm64: dts: qcom: glymur: add coresight nodes")
+Signed-off-by: Jie Gan <jie.gan@oss.qualcomm.com>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Acked-by: Suzuki K Poulose <suzuki.poulose@arm.com>
+Link: https://patch.msgid.link/20261118-fix-tracenoc-probe-v1-4-0298dc5f05ac@oss.qualcomm.com
+---
+ arch/arm64/boot/dts/qcom/glymur.dtsi | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+index 5bb395c3e47c..ad3fb3b596d4 100644
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -7575,12 +7575,14 @@ qm_tpdm_out: endpoint {
+ 			};
+ 		};
+ 
+-		itnoc@11200000 {
+-			compatible = "qcom,coresight-itnoc";
++		tn@11200000 {
++			compatible = "qcom,coresight-tnoc", "arm,primecell";
+ 			reg = <0x0 0x11200000 0x0 0x3c00>;
+ 
+ 			clocks = <&aoss_qmp>;
+-			clock-names = "apb";
++			clock-names = "apb_pclk";
++
++			arm,primecell-periphid = <0x000f0c00>;
+ 
+ 			in-ports {
+ 				#address-cells = <1>;
+-- 
+2.56.1
+

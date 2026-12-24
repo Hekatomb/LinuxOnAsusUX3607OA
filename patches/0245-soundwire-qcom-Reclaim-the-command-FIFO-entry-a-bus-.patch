@@ -1,0 +1,111 @@
+From 7a99748f4e6e7d8ae4b5cd1ece468997be28afa6 Mon Sep 17 00:00:00 2001
+From: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Date: Mon, 14 Dec 2026 17:02:12 +0530
+Subject: [PATCH 245/337] soundwire: qcom: Reclaim the command FIFO entry a bus
+ clash leaves behind
+
+A bus clash aborts the command that lost the arbitration, but the
+controller does not retire the entry that command occupies in the write
+command FIFO, and no existing path reclaims it.  The master clash
+interrupt handler only masks its own interrupt.  The two interrupt
+handlers that do flush the FIFO cannot run in this state: the write FIFO
+overflow interrupt needs a command to be pushed into a full FIFO, which
+swrm_wait_for_wr_fifo_avail() refuses to do, and the command error
+interrupt needs a command to have completed with an error, which an
+aborted one never does.
+
+So the entry stays and the FIFO stays full.  The transfer that caused the
+clash is not the one that fails; every later transfer on the link fails
+instead, inside swrm_wait_for_wr_fifo_avail(), for as long as the link
+lives.  On a Glymur CRD after an audio DSP restart that surfaces as
+playback no longer being able to open:
+
+  6ca0000.soundwire: qcom_swrm_irq_handler: SWR bus clsh detected
+  6ca0000.soundwire: swrm_wait_for_wr_fifo_avail err write overflow
+  wsa884x-codec sdw:4:0:0217:0204:00:0: ASoC error (-61):
+    at snd_soc_pcm_component_pm_runtime_get()
+  MultiMedia1 Playback: ASoC error (-61): at dpcm_fe_dai_startup()
+
+The 16 ms between the clash and the error is the retry loop's whole
+budget, 31 polls of 500 us, over which the outstanding command count
+never moved off the FIFO depth.
+
+Flush the FIFO once on that exhaustion path and poll again.  A FIFO that
+has not retired a single entry for the whole budget is not making
+progress, so the flush cannot discard a command that was still going to
+be executed, and the command error handler already disposes of an
+unexecutable command the same way.  Recovering here rather than from the
+clash handler keeps the flush conditional on proof that the entry really
+is unreclaimable, instead of discarding whatever a live transfer had
+queued at the moment a clash happened to occur.
+
+The polling loop moves into a helper unchanged so that it can be run on
+both sides of the flush.  Its tail test for a count above the FIFO depth
+goes with it: the loop returns as soon as the count is below the depth,
+so exhausting it means the count equals the depth, and a depth wider than
+the count field would mean the loop never exhausts in the first place.
+
+Co-developed-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Signed-off-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Signed-off-by: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Tested-by: Shawn Guo <shengchao.guo@oss.qualcomm.com> # Lenovo Yoga Slim 7x
+---
+ drivers/soundwire/qcom.c | 30 +++++++++++++++++++++++-------
+ 1 file changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 77868eb8649f..d6a7cf36955b 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -489,7 +489,7 @@ static int swrm_wait_for_rd_fifo_avail(struct qcom_swrm_ctrl *ctrl)
+ 	return 0;
+ }
+ 
+-static int swrm_wait_for_wr_fifo_avail(struct qcom_swrm_ctrl *ctrl)
++static bool swrm_wr_fifo_poll_avail(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	u32 fifo_outstanding_cmds, value;
+ 	int fifo_retry_count = SWR_OVERFLOW_RETRY_COUNT;
+@@ -502,17 +502,33 @@ static int swrm_wait_for_wr_fifo_avail(struct qcom_swrm_ctrl *ctrl)
+ 
+ 		/* Check for space in write fifo before writing */
+ 		if (fifo_outstanding_cmds < ctrl->wr_fifo_depth)
+-			return 0;
++			return true;
+ 
+ 		usleep_range(500, 510);
+ 	} while (fifo_retry_count--);
+ 
+-	if (fifo_outstanding_cmds >= ctrl->wr_fifo_depth) {
+-		dev_err_ratelimited(ctrl->dev, "%s err write overflow\n", __func__);
+-		return -EIO;
+-	}
++	return false;
++}
+ 
+-	return 0;
++static int swrm_wait_for_wr_fifo_avail(struct qcom_swrm_ctrl *ctrl)
++{
++	if (swrm_wr_fifo_poll_avail(ctrl))
++		return 0;
++
++	/*
++	 * A bus clash can leave an aborted command in
++	 * the write FIFO. Flush it after the wait expires.
++	 */
++	dev_err_ratelimited(ctrl->dev, "%s write fifo stuck, flushing\n",
++			    __func__);
++	ctrl->reg_write(ctrl, SWRM_CMD_FIFO_CMD, SWRM_CMD_FIFO_FLUSH);
++
++	if (swrm_wr_fifo_poll_avail(ctrl))
++		return 0;
++
++	dev_err_ratelimited(ctrl->dev, "%s err write overflow\n", __func__);
++
++	return -EIO;
+ }
+ 
+ static bool swrm_wait_for_wr_fifo_done(struct qcom_swrm_ctrl *ctrl)
+-- 
+2.56.1
+

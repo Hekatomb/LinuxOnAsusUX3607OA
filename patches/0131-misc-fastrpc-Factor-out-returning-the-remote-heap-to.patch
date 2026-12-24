@@ -1,0 +1,167 @@
+From 3202f32a957255ce1c689eda2a5d58428e00893a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lo=C3=AFc=20Minier?= <loic.minier@oss.qualcomm.com>
+Date: Wed, 16 Dec 2026 21:53:37 +0100
+Subject: [PATCH 131/337] misc: fastrpc: Factor out returning the remote heap
+ to HLOS
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Returning the Audio PD remote heap to HLOS needs its channel: the
+remoteproc device, whose IOMMU domain maps the heap, is looked up from
+the channel device, and the messages are printed against it.
+
+To allow returning the heap once the channel is gone, move unmapping it
+from the remoteproc IOMMU domain, or assigning it back from the DSP VMs,
+to fastrpc_remote_heap_return(). It takes the heap, the remoteproc device
+and a name for its messages as parameters.
+
+No functional change, other than the messages being printed with pr_*()
+and the channel name instead of dev_*().
+
+Signed-off-by: Loïc Minier <loic.minier@oss.qualcomm.com>
+---
+ drivers/misc/fastrpc.c | 106 ++++++++++++++++++++++++-----------------
+ 1 file changed, 61 insertions(+), 45 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 265bb3c4276f..a711a30dbb84 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2777,72 +2777,88 @@ static int fastrpc_remote_heap_map(struct device *rdev,
+ 	return ret;
+ }
+ 
+-static void fastrpc_remote_heap_unmap(struct rpmsg_device *rpdev,
+-				      phys_addr_t addr, u64 size)
++/* The remoteproc device of a channel, with a reference */
++static struct device *fastrpc_get_rproc_dev(struct device *dev)
+ {
+-	struct device_node *rproc_node;
+ 	struct platform_device *rproc_pdev;
+-	struct iommu_domain *domain;
+-	size_t unmapped;
++	struct device_node *rproc_node;
+ 
+-	rproc_node = fastrpc_get_rproc_node(rpdev->dev.of_node);
+-	if (!rproc_node) {
+-		dev_warn(&rpdev->dev, "failed to find remoteproc node for heap unmap\n");
+-		return;
+-	}
++	rproc_node = fastrpc_get_rproc_node(dev->of_node);
++	if (!rproc_node)
++		return NULL;
+ 
+ 	rproc_pdev = of_find_device_by_node(rproc_node);
+ 	of_node_put(rproc_node);
+-	if (!rproc_pdev) {
+-		dev_warn(&rpdev->dev, "failed to find remoteproc platform device for heap unmap\n");
+-		return;
+-	}
+ 
+-	domain = iommu_get_domain_for_dev(&rproc_pdev->dev);
+-	if (!domain) {
+-		dev_warn(&rpdev->dev, "no IOMMU domain for remoteproc during heap unmap\n");
+-		put_device(&rproc_pdev->dev);
+-		return;
+-	}
++	return rproc_pdev ? &rproc_pdev->dev : NULL;
++}
+ 
+-	unmapped = iommu_unmap(domain, addr, size);
+-	if (unmapped != size)
+-		dev_warn(&rpdev->dev, "partial/failed heap unmap: requested=0x%llx unmapped=0x%zx\n",
+-			 size, unmapped);
++/*
++ * Return the remote heap to HLOS: unmap it from the IOMMU domain of
++ * @rproc_dev when @use_iommu_map, or assign it back from the @vmperms VMs.
++ */
++static void fastrpc_remote_heap_return(const char *name, bool use_iommu_map,
++				       struct device *rproc_dev,
++				       phys_addr_t addr, u64 size,
++				       const struct qcom_scm_vmperm *vmperms,
++				       int vmcount)
++{
++	if (use_iommu_map) {
++		struct iommu_domain *domain;
++		size_t unmapped;
++
++		domain = rproc_dev ? iommu_get_domain_for_dev(rproc_dev) : NULL;
++		if (!domain) {
++			pr_warn("%s: no IOMMU domain for remoteproc during heap unmap\n",
++				name);
++			return;
++		}
+ 
+-	put_device(&rproc_pdev->dev);
++		unmapped = iommu_unmap(domain, addr, size);
++		if (unmapped != size)
++			pr_warn("%s: partial/failed heap unmap: requested=0x%llx unmapped=0x%zx\n",
++				name, size, unmapped);
++	} else if (vmcount) {
++		struct qcom_scm_vmperm dst_perms;
++		u64 src_perms = 0;
++		int err, i;
++
++		for (i = 0; i < vmcount; i++)
++			src_perms |= BIT(vmperms[i].vmid);
++
++		dst_perms.vmid = QCOM_SCM_VMID_HLOS;
++		dst_perms.perm = QCOM_SCM_PERM_RWX;
++
++		err = qcom_scm_assign_mem(addr, size, &src_perms, &dst_perms, 1);
++		if (err)
++			pr_err("%s: Failed to assign memory back to HLOS: addr %pa size %#llx err %d\n",
++			       name, &addr, size, err);
++	}
+ }
+ 
+ static void fastrpc_remote_heap_release(struct fastrpc_channel_ctx *cctx,
+ 					 struct rpmsg_device *rpdev)
+ {
++	struct device *rproc_dev = NULL;
++
+ 	if (!cctx->remote_heap_size || !cctx->remote_heap_acquired)
+ 		return;
+ 
+ 	cctx->remote_heap_acquired = false;
+ 
+ 	if (cctx->use_iommu_map) {
+-		fastrpc_remote_heap_unmap(rpdev, cctx->remote_heap_addr,
+-					  cctx->remote_heap_size);
+-	} else if (cctx->vmcount) {
+-		u64 src_perms = 0;
+-		int err, i;
+-		struct qcom_scm_vmperm dst_perms;
+-
+-		for (i = 0; i < cctx->vmcount; i++)
+-			src_perms |= BIT(cctx->vmperms[i].vmid);
+-
+-		dst_perms.vmid = QCOM_SCM_VMID_HLOS;
+-		dst_perms.perm = QCOM_SCM_PERM_RWX;
+-
+-		err = qcom_scm_assign_mem(cctx->remote_heap_addr,
+-					  cctx->remote_heap_size, &src_perms,
+-					  &dst_perms, 1);
+-		if (err)
+-			dev_err(&rpdev->dev,
+-				"Failed to assign memory back to HLOS: addr %pa size %#llx err %d\n",
+-				&cctx->remote_heap_addr, cctx->remote_heap_size, err);
++		rproc_dev = fastrpc_get_rproc_dev(&rpdev->dev);
++		if (!rproc_dev) {
++			dev_warn(&rpdev->dev, "failed to find remoteproc platform device for heap unmap\n");
++			return;
++		}
+ 	}
++
++	fastrpc_remote_heap_return(dev_name(&rpdev->dev), cctx->use_iommu_map,
++				   rproc_dev, cctx->remote_heap_addr,
++				   cctx->remote_heap_size, cctx->vmperms,
++				   cctx->vmcount);
++	put_device(rproc_dev);
+ }
+ 
+ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
+-- 
+2.56.1
+

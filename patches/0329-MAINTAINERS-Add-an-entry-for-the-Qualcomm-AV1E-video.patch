@@ -1,0 +1,37 @@
+From 37b5daf9c7c966bb55c13d1f5f889770802669c3 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:16:21 +0530
+Subject: [PATCH 329/337] MAINTAINERS: Add an entry for the Qualcomm AV1E video
+ encoder
+
+Add a MAINTAINERS entry for the Qualcomm Glymur AV1E video encoder
+driver and its DT binding.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ MAINTAINERS | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 62b39493b051..43504476ed13 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -22964,6 +22964,15 @@ S:	Maintained
+ F:	Documentation/devicetree/bindings/net/qca,qca7000.yaml
+ F:	drivers/net/ethernet/qualcomm/qca*
+ 
++QUALCOMM AV1E VIDEO ENCODER DRIVER
++M:	Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
++M:	Vikash Garodia <vikash.garodia@oss.qualcomm.com>
++L:	linux-media@vger.kernel.org
++L:	linux-arm-msm@vger.kernel.org
++S:	Supported
++F:	Documentation/devicetree/bindings/media/qcom,glymur-av1e.yaml
++F:	drivers/media/platform/qcom/av1e/
++
+ QUALCOMM BAM-DMUX WWAN NETWORK DRIVER
+ M:	Stephan Gerhold <stephan@gerhold.net>
+ L:	netdev@vger.kernel.org
+-- 
+2.56.1
+

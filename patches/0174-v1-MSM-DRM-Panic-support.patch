@@ -1,0 +1,107 @@
+From f8249be86dee9d268eaa23529c17192b64b9c9d9 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 23 Nov 2026 17:50:31 +0100
+Subject: [PATCH 174/337] v1 MSM DRM Panic support
+
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c | 54 +++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 6b44ea303f82..f29d8f9d9677 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -16,10 +16,13 @@
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_panic.h>
++#include <drm/drm_panic_helper.h>
+ 
+ #include <linux/soc/qcom/ubwc.h>
+ 
+ #include "msm_drv.h"
++#include "msm_gem.h"
+ #include "dpu_kms.h"
+ #include "dpu_hw_sspp.h"
+ #include "dpu_hw_util.h"
+@@ -1790,6 +1793,54 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
+ 	return false;
+ }
+ 
++/*
++ * Panic paths may not take GEM locks or create CPU mappings.  For now,
++ * support only linear XRGB8888 scanout buffers already mapped by the
++ * driver (notably the fbdev/fbcon buffer).
++ */
++static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
++				       struct drm_scanout_buffer *sb)
++{
++	struct drm_plane_state *state = READ_ONCE(plane->state);
++	struct drm_framebuffer *fb;
++	struct drm_gem_object *bo;
++	void *vaddr;
++
++	if (!state || !state->visible || !state->fb)
++		return -ENODEV;
++
++	fb = state->fb;
++	if (fb->modifier != DRM_FORMAT_MOD_LINEAR ||
++	    fb->format->format != DRM_FORMAT_XRGB8888 ||
++	    fb->format->num_planes != 1)
++		return -EOPNOTSUPP;
++
++	bo = msm_framebuffer_bo(fb, 0);
++	if (!bo || drm_gem_is_imported(bo))
++		return -ENODEV;
++
++	/* The vmap must have been established before entering panic. */
++	vaddr = READ_ONCE(to_msm_bo(bo)->vaddr);
++	if (!vaddr)
++		return -ENODEV;
++
++	/* Reject framebuffers whose visible pixels exceed their GEM object. */
++	if (!fb->height ||
++	    (u64)fb->pitches[0] < (u64)fb->width * 4 ||
++	    fb->offsets[0] > bo->size ||
++	    (u64)fb->pitches[0] * (fb->height - 1) +
++		(u64)fb->width * 4 > bo->size - fb->offsets[0])
++		return -EINVAL;
++
++	sb->format = fb->format;
++	sb->width = fb->width;
++	sb->height = fb->height;
++	sb->pitch[0] = fb->pitches[0];
++	iosys_map_set_vaddr(&sb->map[0], (u8 *)vaddr + fb->offsets[0]);
++
++	return 0;
++}
++
+ static const struct drm_plane_funcs dpu_plane_funcs = {
+ 		.update_plane = drm_atomic_helper_update_plane,
+ 		.disable_plane = drm_atomic_helper_disable_plane,
+@@ -1798,11 +1849,13 @@ static const struct drm_plane_funcs dpu_plane_funcs = {
+ 		.atomic_destroy_state = dpu_plane_destroy_state,
+ 		.atomic_print_state = dpu_plane_atomic_print_state,
+ 		.format_mod_supported = dpu_plane_format_mod_supported,
++		DRM_PANIC_PLANE_FUNCS,
+ };
+ 
+ static const struct drm_plane_helper_funcs dpu_plane_helper_funcs = {
+ 		.prepare_fb = dpu_plane_prepare_fb,
+ 		.cleanup_fb = dpu_plane_cleanup_fb,
++		.get_scanout_buffer = dpu_plane_get_scanout_buffer,
+ 		.atomic_check = dpu_plane_atomic_check,
+ 		.atomic_update = dpu_plane_atomic_update,
+ };
+@@ -1810,6 +1863,7 @@ static const struct drm_plane_helper_funcs dpu_plane_helper_funcs = {
+ static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
+ 	.prepare_fb = dpu_plane_prepare_fb,
+ 	.cleanup_fb = dpu_plane_cleanup_fb,
++	.get_scanout_buffer = dpu_plane_get_scanout_buffer,
+ 	.atomic_check = dpu_plane_atomic_check,
+ 	.atomic_update = dpu_plane_atomic_update,
+ };
+-- 
+2.56.1
+

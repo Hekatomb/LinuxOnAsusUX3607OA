@@ -1,0 +1,33 @@
+From 076c6eda6df60e1f7f1e981ef5b9233e0882df11 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 14 Dec 2026 04:12:32 +0100
+Subject: [PATCH 032/337] driver core: Log the consumer and supplier on
+ unexpected device links
+
+Include both device names, the flags and the supplier link state in
+the warning from device_links_missing_supplier().
+
+Local diagnostics.
+---
+ drivers/base/core.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/base/core.c b/drivers/base/core.c
+index cbe05197d4a0..c9d746216eed 100644
+--- a/drivers/base/core.c
++++ b/drivers/base/core.c
+@@ -1082,7 +1082,10 @@ static void device_links_missing_supplier(struct device *dev)
+ 		if (link->supplier->links.status == DL_DEV_DRIVER_BOUND) {
+ 			WRITE_ONCE(link->status, DL_STATE_AVAILABLE);
+ 		} else {
+-			WARN_ON(!device_link_test(link, DL_FLAG_SYNC_STATE_ONLY));
++			WARN(!device_link_test(link, DL_FLAG_SYNC_STATE_ONLY),
++				"consumer=%s supplier=%s flags=%#x supplier_status=%d\n",
++				dev_name(dev), dev_name(link->supplier),
++				link->flags, link->supplier->links.status);
+ 			WRITE_ONCE(link->status, DL_STATE_DORMANT);
+ 		}
+ 	}
+-- 
+2.56.1
+

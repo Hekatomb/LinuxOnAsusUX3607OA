@@ -1,0 +1,48 @@
+From d7e71d543cd9cf346e618bb2d2e29e8722f15eb5 Mon Sep 17 00:00:00 2001
+From: Jagadeesh Kona <jagadeesh.kona@oss.qualcomm.com>
+Date: Wed, 4 Nov 2026 10:37:36 +0530
+Subject: [PATCH 296/337] arm64: dts: qcom: glymur: Add support for AV1E clock
+ controller
+
+Add support for AV1 encoder clock controller (AV1ECC) node on
+Qualcomm Glymur platform.
+
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Signed-off-by: Jagadeesh Kona <jagadeesh.kona@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261104-glymur-av1ecc-v2-4-7c25a73fe811@oss.qualcomm.com
+Signed-off-by: Bjorn Andersson <andersson@kernel.org>
+---
+ arch/arm64/boot/dts/qcom/glymur.dtsi | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+index 17d4254b92d7..8e0e81977eef 100644
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -8653,6 +8653,22 @@ apps_smmu: iommu@15000000 {
+ 			dma-coherent;
+ 		};
+ 
++		av1ecc: clock-controller@15220000 {
++			compatible = "qcom,glymur-av1ecc";
++			reg = <0x0 0x15220000 0x0 0x14000>;
++			clocks = <&rpmhcc RPMH_CXO_CLK>,
++				 <&gcc GCC_AV1E_AHB_CLK>;
++
++			power-domains = <&rpmhpd RPMHPD_MMCX>,
++					<&rpmhpd RPMHPD_MXC>;
++			required-opps = <&rpmhpd_opp_low_svs>,
++					<&rpmhpd_opp_low_svs>;
++
++			#clock-cells = <1>;
++			#reset-cells = <1>;
++			#power-domain-cells = <1>;
++		};
++
+ 		pcie_smmu: iommu@15480000 {
+ 			compatible = "arm,smmu-v3";
+ 			reg = <0x0 0x15480000 0x0 0x20000>;
+-- 
+2.56.1
+

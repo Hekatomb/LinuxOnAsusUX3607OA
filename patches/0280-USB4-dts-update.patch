@@ -1,0 +1,46 @@
+From ab91e658a285e20e3a3f7b70e95fc8dd162489b8 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Sun, 29 Nov 2026 10:06:55 +0100
+Subject: [PATCH 280/337] USB4 dts update
+
+---
+ .../qcom/glymur-asus-zenbook-a16-ux3607oa.dts    | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+index e9df276966f3..559ab0997b34 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+@@ -210,6 +210,14 @@ pmic_glink_hs_in1: endpoint {
+ 				port@1 {
+ 					reg = <1>;
+ 
++					pmic_glink_usb4_in1: endpoint {
++						remote-endpoint = <&usb4_1_mode_in>;
++					};
++				};
++
++				port@2 {
++					reg = <2>;
++
+ 					pmic_glink_ss_in1: endpoint {
+ 						remote-endpoint = <&usb_1_qmpphy_out>;
+ 					};
+@@ -1399,6 +1407,14 @@ &usb4_0_mode_in {
+ 	remote-endpoint = <&pmic_glink_usb4_in>;
+ };
+ 
++&usb4_router1 {
++	status = "okay";
++};
++
++&usb4_1_mode_in {
++	remote-endpoint = <&pmic_glink_usb4_in1>;
++};
++
+ &{/soc@0/pcie@1b40000} {
+ 	qcom,pcie-recalibration-thermal-zones = <&thermal_aoss_6 10000>;
+ };
+-- 
+2.56.1
+

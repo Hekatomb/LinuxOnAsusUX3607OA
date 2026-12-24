@@ -1,0 +1,38 @@
+From 1acea5cfff3be31b869340c4fe916fe75a625736 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Thu, 23 Jul 2026 00:42:12 +0100
+Subject: [PATCH 190/337] ASoC: SDCA: allow building without ACPI
+
+The SDCA class driver is useful on non-ACPI platforms where the
+topology is supplied statically via sdca_class_hw_ops.get_function_data.
+
+Drop 'depends on ACPI' from SND_SOC_SDCA and guard the
+ACPI-parsing implementations in sdca_device.c and sdca_functions.c
+with IS_ENABLED(CONFIG_ACPI), providing empty stubs when ACPI is off.
+
+Assisted-by: Claude:claude-opus-4-7
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+(cherry picked from commit 3b5a080afd0a3340256a0df402382cc353ad2a5a)
+---
+ sound/soc/sdca/sdca_functions.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/sdca/sdca_functions.c b/sound/soc/sdca/sdca_functions.c
+index 4f529216000e..3f852ad557fa 100644
+--- a/sound/soc/sdca/sdca_functions.c
++++ b/sound/soc/sdca/sdca_functions.c
+@@ -201,8 +201,10 @@ void sdca_lookup_functions(struct sdw_slave *slave)
+ 
+ 	acpi_dev_for_each_child(adev, find_sdca_function, &slave->sdca_data);
+ }
+-EXPORT_SYMBOL_NS(sdca_lookup_functions, "SND_SOC_SDCA");
++#else
++void sdca_lookup_functions(struct sdw_slave *slave) { }
+ #endif
++EXPORT_SYMBOL_NS(sdca_lookup_functions, "SND_SOC_SDCA");
+ 
+ struct raw_init_write {
+ 	__le32 addr;
+-- 
+2.56.1
+

@@ -1,0 +1,50 @@
+From 97e81b71d6f489893a97b77c459326035130f315 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 11 Dec 2026 20:44:58 +0100
+Subject: [PATCH 291/337] usb: xhci: Guard against NULL parent in tunnel
+ detection
+
+Check that the USB device has a parent before dereferencing it during USB4 tunnel detection.
+
+This is added defensively, null access have not been observed IRL.
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/usb/host/xhci-plat.c | 6 +++++-
+ drivers/usb/host/xhci.c      | 2 +-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
+index 641e31976240..6ea233aa5448 100644
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -45,8 +45,12 @@ static int xhci_plat_update_device(struct usb_hcd *hcd, struct usb_device *udev)
+ 	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+ 	int ret;
+ 
++	if (hcd->speed >= HCD_USB3 && !udev->parent)
++		dev_warn_once(&udev->dev,
++			"xhci: USB3 tunnel detection with NULL parent\n");
++
+ 	if (!xhci->portsc_tunnel_reporting && priv->update_device &&
+-	    hcd->speed >= HCD_USB3 && !udev->parent->parent) {
++	    hcd->speed >= HCD_USB3 && udev->parent && !udev->parent->parent) {
+ 		ret = priv->update_device(hcd, udev);
+ 		if (ret)
+ 			return ret;
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index 20572fea60b5..9ac794d03e50 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -5227,7 +5227,7 @@ int xhci_update_device(struct usb_hcd *hcd, struct usb_device *udev)
+ 	struct xhci_port *port;
+ 
+ 	/* Check if USB3 device at root port is tunneled over USB4 */
+-	if (hcd->speed >= HCD_USB3 && !udev->parent->parent) {
++	if (hcd->speed >= HCD_USB3 && udev->parent && !udev->parent->parent) {
+ 		if (xhci->portsc_tunnel_reporting) {
+ 			port = xhci->usb3_rhub.ports[udev->portnum - 1];
+ 			if (xhci_portsc_readl(port) & PORT_TM)
+-- 
+2.56.1
+

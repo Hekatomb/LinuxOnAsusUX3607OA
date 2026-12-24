@@ -1,29 +1,35 @@
 # ASUS Zenbook A16 (UX3607OA)
-Notes about trying to run Linux on the Asus Zenbook A16. Note this is not something any sane person should do.
+Notes about trying to run Linux on the Asus Zenbook A16.
+The patchset I am currently running (2026-12-24) is in the patches folder.  It should apply cleanly to Linux Kernel 7.4.0.
+The patches comes for the most part from the Linux Kernel Mailing List.
+
+Original author and description has been kept for transparency, attribution, and copyright reasons. Depending the  on the patchset and when it was original posted I may have done a little bit of porting to get them to work with  the 7.4 kernel.
+
+The current kernel isn't 100% stabil. Still struggle with random crashes, hangs and resets. 
+Useful boot parameters: ` clk_ignore_unused irqchip.gicv3_pseudo_nmi=1 ` 
 
 ## Booting
-### This applies to the version 312 of the BIOS/UEFI.
-
+### This applies to the version 314 of the BIOS/UEFI.
 Press Esc at boot to get the UEFI boot menu.
 F2 is the BIOS menu.
-The  press has to be done before the boot logo has done its flare thing.
+The  press has to be done before the boot logo has done doing its flare thing.
 Just press repeatly until you get a boot menu.
 
 Disabling Secure boot is an option in the UEFI menu. It is one of a handfull of options in the entire UEFI menu.
+Boot order is *not* an option in the UEFI menu.
 
-Boot order is *not* an option.
-
-Boot order on this Laptop is very quirky. Not sure if Insyde, Qualcomm, or ASUS is to blame.
+Boot order on this Laptop is very quirky.
 
 What I have deduced:
-If you attempt to add or modify the boot order using efibootmgr then the UEFI will ignore it and rebuild the boot order at next boot.
+Writing to UEFI variable, including bootorder and  boot manager, from  Linux has a depancancy on the gcc_qupv3_oob_m_ahb_clk running. 
+See [patches/0337-qcom-glymur-workaround-Keep-clock-alive-for-UEFI-var.patch].
+If the clock is not running the writes will either fail or corrupt the UEFI variable.
+
+If  the UEFI things the boot list is corrupt it will try to recreate based on the  following logic:
 
 The UEFI will look for known files and paths. 
     * If it doesnt find anything it will default to EFI/BOOT/bootaa64.efi
-    * When manually entering the boot menu (Esc) and if just one of the known EFI files exist, 
-        then you will not get the option to boot from EFI/BOOT/bootaa64.efi on that device.
-
-The known paths and strings are:
+    * It will try to find a known system in the following paths
 
 |    Path                                |  Boot menu text         |      ??                 |
 | -------------------------------------- | ----------------------- | ----------------------- |
@@ -38,41 +44,18 @@ The known paths and strings are:
 |  \EFI\ubuntu\shim.efi                  |  ubuntu                 |  SECURE                 |
 |  \EFI\ubuntu\shim`$cpu$`.efi           |  ubuntu                 |  SECURE                 |
 
-`$cpu$`  seems to resolve to aa64.
-\EFI\ubuntu\shimaa64.efi seems to go first. If it exists then the system will boot that by default. Tested without Secure boot. 
-Windows seems to be the next. There may be an other option before Windows, but if  you want to dual boot Windows and Linux you need to have a bootable file called `\EFI\Gentoo\grubaa64.efi`. 
-Just copy whatever your distro uses into the Ubuntu path. 
-
-If you want to add an extra option to the UEFI Boot or change the order then the only way I have found is using tianocore/EDK2 Shell. 
-Download and build their EDK2 Shell. 
-
-Boot from it (I recommend USB stick).
-
-Find your EFI partition. For me it was fs2:
-
-Command to add Grub as the first Boot option:
-``` 
-fs2:
-bcfg boot add 0 \EFI\Gentoo\grubaa64.efi "Gentoo"
-``` 
-This seems to stick across multi boots over a week.
-
-## Kernel
-Linux-next-20260813 kinda works but screen remains black.
-Apply patch from msg fc3d0dfc-20cb-4289-a0dd-67ace50d42d8 {at} oss.qualcomm.com from the LKML to get the screen
-working.
+`$cpu$` resolves to aa64.
 
 ## Partition
 The harddisk has eleven firmware partitions followed by a EFI partition followed by Windows + Windows and Asus recovery parititons. 
-I would not touch the first eleven partitions. Unknown how the machine would handle if they were modified or deleted.
-
-Partition table is saved in the *info* folder.
+Doesnt seem to be any harmful effects of deleting them.
+Factory  Partition table is saved in the *info* folder.
 
 ## Firmware
 Copy the update folder into your */lib/firmware* (or your firmware search path).
 The files are in a folder called update folder so the board file is not overwritten laster by the package manager
 Make sure the currect firmware is in /lib/firmware/ath12k/QCC2072/hw1.0.
-Get the current firmware from the Linux Firmware Project.
+Get the current firmware from the Linux Firmware Project (todo: verify Linux Firmware from december will recognize the Foxconn QC2072 Wifi adapter).
 
 To recreate:
 Download the current driver pack from Asus' website and extract it by running the exe by using 7-zip.
@@ -90,11 +73,12 @@ Information about the card taken from dmesg on a running system:.
     [    7.476086] kernel: ath12k_wifi7_pci 0004:01:00.0: failed to fetch board data for 
     bus=pci,vendor=17cb,device=1112,subsystem-vendor=105b,subsystem-device=e14f,qmi-chip-id=33,qmi-board-id=255,variant=UX3407Q 
     from ath12k/QCC2072/hw1.0/board-2.bin
+## USB 4
+Firmware files 'usb4.bin' and 'usb4_v2.bin' has been extracted from Asus drivers, ``Drivers/QualcommBSP/USB/QcUsb4Filter8480/QcUsb4Filter8480.sys`` (3e9c6388a76a7e0df41436d47954b880951944ef2d400a521d3a8092974ae467)
 
+| Hardware | Extracted file | Where to find it |
+|---|---|---|
+| USB4-router @ `0x15600000` | `qcom/glymur/usb4.bin` | 39.152 bytes @ file offset `0x74dd0` i begge modellers `QcUsb4Filter8480.sys`. 0f2eb991490ce26b7d3932f2af44987f61e033f5b689e5bf7642f457a13cbb1d|
+| USB4-router @ `0x15800000` | `qcom/glymur/usb4_v2.bin` | 48.268 bytes @ file offset `0x5d4f0` (2fc59d3dba382135defd85dc303052c85aefb22001f675f33ade0b7f6a52963f).  
 ## RTC
-A simple readonly RTC driver is located in the folder `patches/self/glymur-pmgk-rtc-oot` of this project until Linux kernel gets its own.
-
-## Problems and thing that is not working
-Oh boy. Screen not showing anything for a long time during boot. 
-Sound  is a bit  flaky. Random reboots. USB reliability problems. 
-Definately not fit for proper use yet, but the people at LKML are steadily improving. 
+(https://lore.kernel.org/r/20261218-gio-framework-rtc-driver-2026-10-12-v6-3-b1cb790c2d66@oss.qualcomm.com)

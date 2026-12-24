@@ -1,0 +1,76 @@
+From 3aba65c4f40bf9f0a264b41cb08ac5164217d211 Mon Sep 17 00:00:00 2001
+From: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Date: Mon, 14 Dec 2026 17:02:11 +0530
+Subject: [PATCH 244/337] soundwire: qcom: Reprogram the controller when the
+ command FIFO is stuck
+
+Restoring the link when the frame generator fails to start is not enough
+to get a controller working again after the audio DSP has been restarted.
+The frame generator can come back while the controller is still unable to
+accept a single command, and in that state the link is silently dead:
+every transfer ends as
+
+  6c80000.soundwire: swrm_wait_for_wr_fifo_avail err write overflow
+  wsa884x-codec sdw:1:0:0217:0204:00:0: ASoC error (-61):
+    at snd_soc_pcm_component_pm_runtime_get()
+
+Dumping the controllers of a board that has two identical SoundWire
+instances driving two speaker pairs shows what differs.  Every
+configuration register of the failing instance matches the working one
+exactly, including the frame control banks, the command FIFO
+configuration, the interrupt enables and the link status, so the
+programming done when the link was restored did take effect.  The only
+difference is the command FIFO status: the failing instance reports
+sixteen outstanding write commands, which is the FIFO depth read out of
+SWRM_COMP_PARAMS, while the working instance reports none.
+
+The write FIFO is therefore full, and it stays full.  Exiting clock stop
+does not reset it, the count survives runtime suspend and resume, and
+nothing drains it: the clash handler only masks its own interrupt, and
+the two paths that flush the FIFO are reached from the overflow and the
+command error interrupts, neither of which is raised while the FIFO is
+merely full and idle.  swrm_wait_for_wr_fifo_avail() just reports the
+condition and leaves it in place, so once the FIFO has filled up the
+peripherals on that link can never be reached again.
+
+Reprogramming the controller does reset the command FIFO, so extend the
+health check already done on resume to cover it.  The existing
+swrm_wait_for_wr_fifo_done() helper is exactly the right test: it returns
+immediately when the FIFO is empty, which it is on every normal resume,
+and only waits when commands really are outstanding, so no delay is added
+to the working path.
+
+Co-developed-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Signed-off-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Signed-off-by: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Tested-by: Shawn Guo <shengchao.guo@oss.qualcomm.com> # Lenovo Yoga Slim 7x
+---
+ drivers/soundwire/qcom.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 5d8cb9aa943c..77868eb8649f 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1921,6 +1921,18 @@ static int swrm_runtime_resume(struct device *dev)
+ 			return 0;
+ 		}
+ 
++		/*
++		 * Exiting clock stop does not reset the command FIFO. A command
++		 * left outstanding when the DSP went down keeps its slot, nothing
++		 * else drains it, and once it fills up the link is dead even
++		 * though the frame generator is running.
++		 */
++		if (!swrm_wait_for_wr_fifo_done(ctrl)) {
++			dev_err(ctrl->dev, "command fifo stuck, reinitialising\n");
++			swrm_restart_link(ctrl);
++			return 0;
++		}
++
+ 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
+ 		if (ret < 0)
+ 			dev_err(ctrl->dev, "bus failed to exit clock stop %d\n", ret);
+-- 
+2.56.1
+

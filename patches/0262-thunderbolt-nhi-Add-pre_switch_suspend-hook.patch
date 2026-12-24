@@ -1,0 +1,61 @@
+From 2b9cee66945263f86bccd260681e377d308b1e62 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Tue, 24 Nov 2026 21:01:37 +0100
+Subject: [PATCH 262/337] thunderbolt: nhi: Add pre_switch_suspend hook
+
+The Qualcomm router firmware requires a three-way handshake during its
+suspend routines as the OS writes the SLP bit to a connected device.
+
+Add a hook right beforehand to allow synchronizing right as it happens.
+
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+---
+ drivers/thunderbolt/nhi.h    | 2 ++
+ drivers/thunderbolt/switch.c | 4 ++++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/drivers/thunderbolt/nhi.h b/drivers/thunderbolt/nhi.h
+index 71f750451aac..9bafb84cf60a 100644
+--- a/drivers/thunderbolt/nhi.h
++++ b/drivers/thunderbolt/nhi.h
+@@ -53,6 +53,7 @@ extern const struct dev_pm_ops nhi_pm_ops;
+  * @release_ring_irq: NHI specific interrupt release hook
+  * @is_present: Whether the device is currently present on the parent bus
+  * @init_interrupts: NHI specific interrupt initialization hook
++ * @post_switch_suspend: NHI specific hook to call before suspending a switch
+  */
+ struct tb_nhi_ops {
+ 	int (*init)(struct tb_nhi *nhi);
+@@ -68,6 +69,7 @@ struct tb_nhi_ops {
+ 	void (*release_ring_irq)(struct tb_ring *ring);
+ 	bool (*is_present)(struct tb_nhi *nhi);
+ 	int (*init_interrupts)(struct tb_nhi *nhi);
++	void (*pre_switch_suspend)(struct tb_nhi *nhi);
+ };
+ 
+ /*
+diff --git a/drivers/thunderbolt/switch.c b/drivers/thunderbolt/switch.c
+index d22d8db8f890..4908c8b0e580 100644
+--- a/drivers/thunderbolt/switch.c
++++ b/drivers/thunderbolt/switch.c
+@@ -3660,6 +3660,7 @@ int tb_switch_resume(struct tb_switch *sw, bool runtime)
+  */
+ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
+ {
++	struct tb_nhi *nhi = sw->tb->nhi;
+ 	unsigned int flags = 0;
+ 	struct tb_port *port;
+ 	int err;
+@@ -3693,6 +3694,9 @@ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
+ 
+ 	tb_switch_set_wake(sw, flags, runtime);
+ 
++	if (nhi->ops->pre_switch_suspend)
++		nhi->ops->pre_switch_suspend(nhi);
++
+ 	if (tb_switch_is_usb4(sw))
+ 		usb4_switch_set_sleep(sw);
+ 	else
+-- 
+2.56.1
+

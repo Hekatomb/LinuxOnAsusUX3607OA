@@ -1,0 +1,167 @@
+From 575a4360993eb0e94a20386f5510b248a0863284 Mon Sep 17 00:00:00 2001
+From: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Date: Mon, 14 Dec 2026 17:02:10 +0530
+Subject: [PATCH 243/337] soundwire: qcom: Reprogram the controller when the
+ link fails to resume
+
+A controller whose peripherals can keep their state across a clock stop
+takes the light path out of runtime suspend: pulse the audio CGCR, restart
+the bus clock, re-arm the interrupts and let the peripherals exit clock
+stop.  That path never reprograms the controller, because it assumes the
+controller still holds the configuration it was given when the link was
+first brought up.
+
+On Qualcomm LPASS that assumption does not survive an audio DSP restart.
+The DSP owns the LPASS clock and vote controller, so while it is down the
+audio core loses its votes and the SoundWire controller's register block
+is reset.  The controller device itself is never unbound - it is a child
+of the SoC node, not of the remoteproc - so nothing notices, and the next
+resume runs the light path against a controller whose frame shape, ports
+and interrupt configuration are all gone.  The frame generator cannot
+start, every subsequent command on the link is ignored, and the link stays
+dead for the lifetime of the boot:
+
+  7630000.soundwire: swrm_wait_for_frame_gen_enabled: link status not ...
+  7630000.soundwire: link failed to connect
+  7630000.soundwire: swrm_wait_for_wr_fifo_avail err write overflow
+  wcd9378 sdw:3:0:0217:0110:00:3: failed to restore cache: -61
+
+The first pair appears a quarter of a second after the DSP comes back up,
+with no userspace involved, and repeats identically on every later resume.
+
+Reprogram the controller when the frame generator fails to start rather
+than reporting it and carrying on with a dead link.  The recovery is the
+bring-up sequence the clock-stop-incapable path already performs on every
+resume, so factor that out into swrm_restart_link() and reuse it: software
+reset, qcom_swrm_init(), then wait for the frame generator.
+
+Whether the link has to be enumerated again afterwards depends on how the
+peripherals lost it.  They only lose their device number when the bus
+clock is taken away without preparing them for it, which is the
+clock-stop-incapable case, and there the hardware status is the only
+source of truth.  Peripherals that were parked in clock stop kept their
+device number and their configuration, so they do not take part in
+enumeration again: the status register would report an empty link, and
+handing that to the bus core would detach every peripheral it knows about
+for the rest of the link's life.  So only enumerate again in the first
+case, and leave the attachment state the bus core already holds alone in
+the second.
+
+The reset also clears the controller's address page registers, while the
+software shadows that let a transfer skip a redundant SCP_ADDRPAGE1/2
+write describe state held in the peripherals and survive it.  Enumeration
+is the only thing that invalidates them, and a link restored from clock
+stop deliberately does not enumerate, so the next transfer would find a
+shadow matching the page it wants, skip the write and address whichever
+page the peripheral is actually on.  Invalidate them next to the reset
+that makes them meaningless, which covers the full bring-up case as well.
+
+This only runs once the hardware has been polled and found not to have
+started, so a controller that resumes normally is untouched.
+
+Co-developed-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Signed-off-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Signed-off-by: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Tested-by: Shawn Guo <shengchao.guo@oss.qualcomm.com> # Lenovo Yoga Slim 7x
+---
+ drivers/soundwire/qcom.c | 70 ++++++++++++++++++++++++++++++----------
+ 1 file changed, 53 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index fd451637efb9..5d8cb9aa943c 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1825,6 +1825,47 @@ static void qcom_swrm_remove(struct platform_device *pdev)
+ 	clk_disable_unprepare(ctrl->hclk);
+ }
+ 
++/*
++ * Program the controller from scratch and let the peripherals
++ * re-enumerate. Used both for a clock-stop-incapable peripheral's
++ * normal resume and to recover a controller whose registers were
++ * reset while suspended.
++ */
++static void swrm_restart_link(struct qcom_swrm_ctrl *ctrl)
++{
++	reinit_completion(&ctrl->enumeration);
++	ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
++	usleep_range(100, 105);
++
++	/*
++	 * Reset invalidates the cached peripheral
++	 * address-page state.
++	 */
++	memset(ctrl->page1_cache, 0xff, sizeof(ctrl->page1_cache));
++	memset(ctrl->page2_cache, 0xff, sizeof(ctrl->page2_cache));
++
++	qcom_swrm_init(ctrl);
++
++	usleep_range(100, 105);
++	if (!swrm_wait_for_frame_gen_enabled(ctrl))
++		dev_err(ctrl->dev, "link failed to connect\n");
++
++	/*
++	 * Peripherals parked in clock stop keep their device number and
++	 * configuration, so only a clock-stop-incapable peripheral needs to
++	 * re-enumerate here; the bus core's attachment state is still valid
++	 * otherwise.
++	 */
++	if (!ctrl->clock_stop_not_supported)
++		return;
++
++	/* wait for hw enumeration to complete */
++	wait_for_completion_timeout(&ctrl->enumeration,
++				    msecs_to_jiffies(TIMEOUT_MS));
++	qcom_swrm_get_device_status(ctrl);
++	sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++}
++
+ static int swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+@@ -1838,21 +1879,7 @@ static int swrm_runtime_resume(struct device *dev)
+ 		qcom_swrm_mask_wake_irq(ctrl);
+ 
+ 	if (ctrl->clock_stop_not_supported) {
+-		reinit_completion(&ctrl->enumeration);
+-		ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
+-		usleep_range(100, 105);
+-
+-		qcom_swrm_init(ctrl);
+-
+-		usleep_range(100, 105);
+-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
+-			dev_err(ctrl->dev, "link failed to connect\n");
+-
+-		/* wait for hw enumeration to complete */
+-		wait_for_completion_timeout(&ctrl->enumeration,
+-					    msecs_to_jiffies(TIMEOUT_MS));
+-		qcom_swrm_get_device_status(ctrl);
+-		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++		swrm_restart_link(ctrl);
+ 	} else {
+ 		reset_control_reset(ctrl->audio_cgcr);
+ 
+@@ -1882,8 +1909,17 @@ static int swrm_runtime_resume(struct device *dev)
+ 				ctrl->intr_mask);
+ 
+ 		usleep_range(100, 105);
+-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
+-			dev_err(ctrl->dev, "link failed to connect\n");
++		if (!swrm_wait_for_frame_gen_enabled(ctrl)) {
++			/*
++			 * Exiting clock stop assumes the controller still holds its
++			 * configuration. An ADSP restart can reset it, so reprogram the
++			 * controller instead of leaving the link dead.
++			 */
++			dev_err(ctrl->dev,
++				"link failed to connect, reinitialising\n");
++			swrm_restart_link(ctrl);
++			return 0;
++		}
+ 
+ 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
+ 		if (ret < 0)
+-- 
+2.56.1
+

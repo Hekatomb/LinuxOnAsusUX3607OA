@@ -1,0 +1,70 @@
+From 6b57314c524ec0629e9cfd8860fee12ce45849c9 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 14 Dec 2026 04:12:32 +0100
+Subject: [PATCH 004/337] arm64: smccc: Use the out-of-line wrapper for SMCCC
+ 1.1 SMC calls
+
+Route arm64 SMC calls through arm_smccc_smc() so the compiler treats
+x4-x17 as caller-clobbered. Keep the existing HVC path unchanged.
+
+Local workaround for the register clobber observed on Glymur.
+---
+ include/linux/arm-smccc.h | 41 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/include/linux/arm-smccc.h b/include/linux/arm-smccc.h
+index 75f9d3f1723b..5b5fd3c53c30 100644
+--- a/include/linux/arm-smccc.h
++++ b/include/linux/arm-smccc.h
+@@ -661,7 +661,48 @@ asmlinkage void __arm_smccc_hvc(unsigned long a0, unsigned long a1,
+  * to the SMC instruction. The return values are updated with the content
+  * from register 0 to 3 on return from the SMC instruction if not NULL.
+  */
++#ifdef CONFIG_ARM64
++/*
++ * Some firmware advertises SMCCC v1.1 but clobbers x4-x17.
++ * Use the out-of-line wrapper to make the compiler treat these registers
++ * as caller-clobbered, without changing the advertised SMCCC version.
++ */
++static __always_inline void
++__arm_smccc_1_1_smc_safe(u32 a0, unsigned long a1, unsigned long a2,
++			unsigned long a3, unsigned long a4, unsigned long a5,
++			unsigned long a6, unsigned long a7,
++			struct arm_smccc_res *res)
++{
++	struct arm_smccc_res tmp;
++
++	arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res ? res : &tmp);
++}
++
++#define __arm_smccc_1_1_smc_9(a0, a1, a2, a3, a4, a5, a6, a7, res)	\
++	__arm_smccc_1_1_smc_safe((u32)(a0), (unsigned long)(a1),	\
++		(unsigned long)(a2), (unsigned long)(a3),		\
++		(unsigned long)(a4), (unsigned long)(a5),		\
++		(unsigned long)(a6), (unsigned long)(a7), (res))
++#define __arm_smccc_1_1_smc_8(a0, a1, a2, a3, a4, a5, a6, res)		\
++	__arm_smccc_1_1_smc_9(a0, a1, a2, a3, a4, a5, a6, 0, res)
++#define __arm_smccc_1_1_smc_7(a0, a1, a2, a3, a4, a5, res)		\
++	__arm_smccc_1_1_smc_8(a0, a1, a2, a3, a4, a5, 0, res)
++#define __arm_smccc_1_1_smc_6(a0, a1, a2, a3, a4, res)			\
++	__arm_smccc_1_1_smc_7(a0, a1, a2, a3, a4, 0, res)
++#define __arm_smccc_1_1_smc_5(a0, a1, a2, a3, res)			\
++	__arm_smccc_1_1_smc_6(a0, a1, a2, a3, 0, res)
++#define __arm_smccc_1_1_smc_4(a0, a1, a2, res)				\
++	__arm_smccc_1_1_smc_5(a0, a1, a2, 0, res)
++#define __arm_smccc_1_1_smc_3(a0, a1, res)				\
++	__arm_smccc_1_1_smc_4(a0, a1, 0, res)
++#define __arm_smccc_1_1_smc_2(a0, res)					\
++	__arm_smccc_1_1_smc_3(a0, 0, res)
++
++#define arm_smccc_1_1_smc(...)						\
++	CONCATENATE(__arm_smccc_1_1_smc_, COUNT_ARGS(__VA_ARGS__))(__VA_ARGS__)
++#else
+ #define arm_smccc_1_1_smc(...)	__arm_smccc_1_1(SMCCC_SMC_INST, __VA_ARGS__)
++#endif
+ 
+ /*
+  * arm_smccc_1_1_hvc() - make an SMCCC v1.1 compliant HVC call
+-- 
+2.56.1
+

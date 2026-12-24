@@ -1,0 +1,26 @@
+From 257e21c8813e53e9c7e8d5c6b7e6822c10473be8 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Sat, 28 Nov 2026 15:52:35 +0100
+Subject: [PATCH 279/337] thunderbolt: Allow USB3 tunneling for Glymur testing
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/thunderbolt/tunnel.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/thunderbolt/tunnel.c b/drivers/thunderbolt/tunnel.c
+index d79596b3a57e..a8b7fd6426ce 100644
+--- a/drivers/thunderbolt/tunnel.c
++++ b/drivers/thunderbolt/tunnel.c
+@@ -2436,7 +2436,7 @@ int tb_tunnel_activate(struct tb_tunnel *tunnel)
+ 	int res, i;
+ 
+ 	tb_tunnel_dbg(tunnel, "activating\n");
+-	if (!tb_tunnel_is_dma(tunnel))
++	if (!tb_tunnel_is_dma(tunnel) && !tb_tunnel_is_usb3(tunnel))
+ 		return -EOPNOTSUPP;
+ 
+ 	/*
+-- 
+2.56.1
+

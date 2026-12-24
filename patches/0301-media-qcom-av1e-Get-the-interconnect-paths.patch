@@ -1,0 +1,107 @@
+From 049d1dc84dc68ebb29ce503a075674d206565eeb Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:15:53 +0530
+Subject: [PATCH 301/337] media: qcom: av1e: Get the interconnect paths
+
+AV1E has two interconnect paths: cpu-cfg for the register accesses and
+video-mem for the DMA traffic of the encoder. Get both by name at
+probe.
+
+With this the clocks, resets, power domains and interconnects of the
+binding are all taken at probe. No bandwidth is voted yet, that comes
+with the power on.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/av1e/av1e_core.h  | 10 ++++++++++
+ drivers/media/platform/qcom/av1e/av1e_probe.c | 18 ++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+index 598b8d25be2d..3b26cdbeb9a5 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.h
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -10,6 +10,7 @@
+ 
+ struct dev_pm_domain_list;
+ struct device;
++struct icc_bulk_data;
+ 
+ /* Clocks, named in av1e_clk_names[] */
+ #define AV1E_NUM_CLKS				10
+@@ -17,6 +18,13 @@ struct device;
+ /* Block resets, named in av1e_reset_names[] */
+ #define AV1E_NUM_RESETS				5
+ 
++/* core->icc_tbl[] index */
++enum av1e_icc_path {
++	AV1E_ICC_CPU_CFG,
++	AV1E_ICC_VIDEO_MEM,
++	AV1E_NUM_ICC,
++};
++
+ /*
+  * struct av1e_core - AV1E core
+  *
+@@ -24,6 +32,7 @@ struct device;
+  * @ubwc_base: UBWC_RD block (DT "ubwc-rd", wrapper offset 0x40000)
+  * @ps_base: Wave6 PS block (DT "ps", wrapper offset 0x100000). The register
+  *	offsets are all relative to the wrapper.
++ * @icc_tbl: interconnect paths, indexed by enum av1e_icc_path
+  * @clock_tbl/@clk_count: clocks named in av1e_clk_names[]
+  * @resets: block resets named in av1e_reset_names[]
+  * @pmdomain_tbl/@pd_dev: AV1ECC core GDSC, switched by hand.
+@@ -33,6 +42,7 @@ struct av1e_core {
+ 	void __iomem *reg_base;
+ 	void __iomem *ubwc_base;
+ 	void __iomem *ps_base;
++	struct icc_bulk_data *icc_tbl;
+ 	struct clk_bulk_data *clock_tbl;
+ 	u32 clk_count;
+ 	struct reset_control_bulk_data *resets;
+diff --git a/drivers/media/platform/qcom/av1e/av1e_probe.c b/drivers/media/platform/qcom/av1e/av1e_probe.c
+index 7c8277f6ec6d..5e414890ad72 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_probe.c
++++ b/drivers/media/platform/qcom/av1e/av1e_probe.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/interconnect.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -13,6 +14,19 @@
+ 
+ #include "av1e_core.h"
+ 
++static int av1e_init_icc(struct av1e_core *core)
++{
++	core->icc_tbl = devm_kcalloc(core->dev, AV1E_NUM_ICC, sizeof(*core->icc_tbl),
++				     GFP_KERNEL);
++	if (!core->icc_tbl)
++		return -ENOMEM;
++
++	core->icc_tbl[AV1E_ICC_CPU_CFG].name = "cpu-cfg";
++	core->icc_tbl[AV1E_ICC_VIDEO_MEM].name = "video-mem";
++
++	return devm_of_icc_bulk_get(core->dev, AV1E_NUM_ICC, core->icc_tbl);
++}
++
+ /* Names from qcom,glymur-av1e.yaml, enabled in this order */
+ static const char * const av1e_clk_names[AV1E_NUM_CLKS] = {
+ 	"axi",
+@@ -158,6 +172,10 @@ static int av1e_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = av1e_init_icc(core);
++	if (ret)
++		return ret;
++
+ 	ret = av1e_init_power_domains(core);
+ 	if (ret)
+ 		return ret;
+-- 
+2.56.1
+

@@ -1,0 +1,126 @@
+From 5864bb7aaf1143de24657270bc20c244c66a0a50 Mon Sep 17 00:00:00 2001
+From: Chunfeng Yun <chunfeng.yun@mediatek.com>
+Date: Sat, 5 Dec 2026 16:33:26 +0800
+Subject: [PATCH 260/337] thunderbolt: Fix error handling and unwind paths in
+ nhi_probe()
+
+Currently, nhi_probe() has several issues in its error unwind
+paths:
+
+1. Incomplete cleanup on failure:
+If an error occurs after interrupts are initialized, such as in
+nhi->ops->init() or nhi_select_cm(), nhi_probe() immediately
+returns without calling nhi_shutdown().
+This leaves resources uncleaned:
+- Hardware interrupt registers remain unmasked.
+- Any scheduled nhi->interrupt_work is not flushed before the driver
+  core frees the tb_nhi structure, risking a use-after-free.
+- For Ice Lake PCIe controllers, icl_nhi_ops.init powers on the
+  controller, but icl_nhi_shutdown() is never called to turn
+  force-power back off, leaking power.
+
+2. Fragile initialization order:
+dma_set_mask_and_coherent() and spin_lock_init(&nhi->lock) are called
+after nhi->ops->init_interrupts(). If a hardware interrupt fires
+immediately upon registration, nhi_msi() schedules interrupt_work,
+which acquires &nhi->lock before it is initialized. Furthermore, if
+DMA mask configuration fails, interrupts have already been allocated
+and must be torn down.
+
+Improve the probe sequence and error handling:
+- Move dma_set_mask_and_coherent() and spin_lock_init() before
+  nhi->ops->init_interrupts(). If DMA mask setup fails, exit early
+  before interrupts are enabled.
+- Handle post-interrupt error paths by nhi_shutdown().
+
+Signed-off-by: Chunfeng Yun <chunfeng.yun@mediatek.com>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Signed-off-by: Mika Westerberg <westeri@kernel.org>
+(cherry picked from commit 0b4bbb458cfcf99985d1195beb01237832dd5d77)
+---
+ drivers/thunderbolt/nhi.c | 34 +++++++++++++++++++++-------------
+ 1 file changed, 21 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+index e48521482c02..0bd4f7b61ac8 100644
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -1325,6 +1325,10 @@ int nhi_probe(struct tb_nhi *nhi)
+ 	if (!nhi->ops->init_interrupts)
+ 		return dev_err_probe(dev, -EINVAL, "missing required NHI ops\n");
+ 
++	res = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
++	if (res)
++		return dev_err_probe(dev, res, "failed to set DMA mask\n");
++
+ 	nhi->hop_count = ioread32(nhi->iobase + REG_CAPS) & 0x3ff;
+ 	dev_dbg(dev, "total paths: %d\n", nhi->hop_count);
+ 
+@@ -1335,6 +1339,8 @@ int nhi_probe(struct tb_nhi *nhi)
+ 	if (!nhi->tx_rings || !nhi->rx_rings || !nhi->interrupt_mask)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&nhi->lock);
++
+ 	nhi_reset(nhi);
+ 
+ 	/* In case someone left them on. */
+@@ -1344,24 +1350,22 @@ int nhi_probe(struct tb_nhi *nhi)
+ 	if (res)
+ 		return dev_err_probe(dev, res, "cannot enable interrupts, aborting\n");
+ 
+-	spin_lock_init(&nhi->lock);
+-
+-	res = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+-	if (res)
+-		return dev_err_probe(dev, res, "failed to set DMA mask\n");
+-
+ 	if (nhi->ops->init) {
+ 		res = nhi->ops->init(nhi);
+-		if (res)
+-			return dev_err_probe(dev, res, "NHI specific init failed\n");
++		if (res) {
++			dev_err_probe(dev, res, "NHI specific init failed\n");
++			goto err;
++		}
+ 	}
+ 
+ 	init_completion(&nhi->domain_released);
+ 
+ 	tb = nhi_select_cm(nhi);
+-	if (!tb)
+-		return dev_err_probe(dev, -ENODEV,
+-			"failed to determine connection manager, aborting\n");
++	if (!tb) {
++		res = dev_err_probe(dev, -ENODEV,
++				    "failed to determine connection manager, aborting\n");
++		goto err;
++	}
+ 
+ 	dev_dbg(dev, "NHI initialized, starting thunderbolt\n");
+ 
+@@ -1375,8 +1379,8 @@ int nhi_probe(struct tb_nhi *nhi)
+ 		 */
+ 		tb_domain_put(tb);
+ 		wait_for_completion(&nhi->domain_released);
+-		nhi_shutdown(nhi);
+-		return dev_err_probe(dev, res, "failed to add domain\n");
++		dev_err_probe(dev, res, "failed to add domain\n");
++		goto err;
+ 	}
+ 	dev_set_drvdata(dev, tb);
+ 
+@@ -1388,6 +1392,10 @@ int nhi_probe(struct tb_nhi *nhi)
+ 	pm_runtime_put_autosuspend(dev);
+ 
+ 	return 0;
++
++err:
++	nhi_shutdown(nhi);
++	return res;
+ }
+ 
+ /*
+-- 
+2.56.1
+

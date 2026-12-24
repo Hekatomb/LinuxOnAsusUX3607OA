@@ -1,0 +1,72 @@
+From 48c6f59b6e68e7e898126db3c878711d65a92b93 Mon Sep 17 00:00:00 2001
+From: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Date: Mon, 14 Dec 2026 17:02:13 +0530
+Subject: [PATCH 246/337] soundwire: qcom: exit clock-stop after link
+ reinitialisation on resume
+
+swrm_runtime_resume() returns early after swrm_restart_link() on both
+the frame-generator and command-FIFO recovery paths, before reaching
+the sdw_bus_exit_clk_stop() call a few lines below. On controllers
+that do support clock-stop (clock_stop_not_supported == false),
+swrm_runtime_suspend() genuinely entered clock-stop before the
+resume, so every attached peripheral is left with CLK_STP_PREP set
+in SDW_SCP_SYSTEMCTRL.
+
+swrm_restart_link() only resets and reprograms the controller side
+(SW_RESET, frame-generator enable, FIFO reset); it performs no bus
+transactions towards the peripherals. None of the DisCo properties
+that would let the core take the simplified clock-stop-exit path
+(mipi-sdw-simplified-clockstopprepare-sm-supported) are present on
+the attached peripheral nodes, so sdw_bus_exit_clk_stop() takes the
+full per-peripheral handshake: clear CLK_STP_PREP via
+sdw_slave_clk_stop_prepare() and poll SDW_SCP_STAT via
+sdw_bus_wait_for_clk_prep_deprep(). Skipping that handshake leaves
+every peripheral's internal state out of sync with the bus even
+though the controller itself now looks healthy.
+
+Let both recovery branches fall through to the existing
+sdw_bus_exit_clk_stop() call instead of returning early, so the
+peripheral-side handshake always runs once the controller has been
+brought back up.
+
+Co-developed-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Signed-off-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Signed-off-by: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Tested-by: Shawn Guo <shengchao.guo@oss.qualcomm.com> # Lenovo Yoga Slim 7x
+---
+ drivers/soundwire/qcom.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index d6a7cf36955b..55e41006b420 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1934,7 +1934,12 @@ static int swrm_runtime_resume(struct device *dev)
+ 			dev_err(ctrl->dev,
+ 				"link failed to connect, reinitialising\n");
+ 			swrm_restart_link(ctrl);
+-			return 0;
++			/*
++			 * Fall through to sdw_bus_exit_clk_stop() below: reinitialising the
++			 * controller does not run the peripheral-side clock-stop-exit
++			 * handshake that every attached peripheral still needs after a real
++			 * clock-stop entry.
++			 */
+ 		}
+ 
+ 		/*
+@@ -1946,7 +1951,10 @@ static int swrm_runtime_resume(struct device *dev)
+ 		if (!swrm_wait_for_wr_fifo_done(ctrl)) {
+ 			dev_err(ctrl->dev, "command fifo stuck, reinitialising\n");
+ 			swrm_restart_link(ctrl);
+-			return 0;
++			/*
++			 * Same reason as above: reinitialising the controller doesn't run
++			 * that handshake either.
++			 */
+ 		}
+ 
+ 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
+-- 
+2.56.1
+

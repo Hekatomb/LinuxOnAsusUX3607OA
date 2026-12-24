@@ -1,0 +1,33 @@
+From 9e6266db65fa9993c22a51c381ac9b52da7dc100 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:16:23 +0530
+Subject: [PATCH 331/337] arm64: dts: qcom: glymur-crd: Enable AV1E video
+ encoder
+
+Enable the AV1E video encoder on the Glymur CRD with the CRD firmware.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur-crd.dtsi | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+index 927e10b08af3..c21c491e2f60 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+@@ -611,6 +611,12 @@ vreg_l4h_e0_1p2: ldo4 {
+ 	};
+ };
+ 
++&av1e {
++	firmware-name = "qcom/vpu/qcav1e8480.mbn";
++
++	status = "okay";
++};
++
+ &i2c9 {
+ 	clock-frequency = <400000>;
+ 
+-- 
+2.56.1
+

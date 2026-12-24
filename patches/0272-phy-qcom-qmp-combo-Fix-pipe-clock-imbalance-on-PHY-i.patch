@@ -1,0 +1,32 @@
+From 53e42df25a2e6469ab6c56b590db73077c275190 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 26 Nov 2026 14:38:04 +0100
+Subject: [PATCH 272/337] phy: qcom: qmp-combo: Fix pipe clock imbalance on PHY
+ initialization failure
+
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 6 ------
+ 1 file changed, 6 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 77cafbb28dce..a55fdfce535c 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -4888,14 +4888,8 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 			PHY_INIT_COMPLETE_TIMEOUT);
+ 	if (ret) {
+ 		dev_err(qmp->dev, "phy initialization timed-out\n");
+-		goto err_disable_pipe_clk;
+ 	}
+ 
+-	return 0;
+-
+-err_disable_pipe_clk:
+-	clk_disable_unprepare(qmp->pipe_clk);
+-
+ 	return ret;
+ }
+ 
+-- 
+2.56.1
+

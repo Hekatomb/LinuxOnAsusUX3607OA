@@ -1,0 +1,317 @@
+From bd880be5517a04006ef43341e8ea544c967386a0 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:15:55 +0530
+Subject: [PATCH 303/337] media: qcom: av1e: Set up the firmware memory and
+ device
+
+The AV1E firmware is loaded into a reserved memory region and handled by
+TZ PAS. Get the region and allocate the PAS context at probe, deferring
+the probe until TZ PAS is available.
+
+When Linux runs at EL2 it owns the SMMU, and the firmware stream has its
+own SID described by the "video-firmware" child node. Register that child
+so that it gets an IOMMU domain, the carveout is mapped in it when the
+firmware is loaded.
+
+The AV1E context bank and the HFI addresses are 32 bit. Set a 32 bit
+DMA mask, maximum segment size and segment boundary, so that the DMA
+API only hands out IOVAs the firmware can use.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/av1e/Kconfig      |   3 +
+ drivers/media/platform/qcom/av1e/Makefile     |   3 +-
+ drivers/media/platform/qcom/av1e/av1e_core.h  |  10 ++
+ .../media/platform/qcom/av1e/av1e_firmware.c  | 119 ++++++++++++++++++
+ .../media/platform/qcom/av1e/av1e_firmware.h  |  14 +++
+ drivers/media/platform/qcom/av1e/av1e_probe.c |  27 +++-
+ 6 files changed, 174 insertions(+), 2 deletions(-)
+ create mode 100644 drivers/media/platform/qcom/av1e/av1e_firmware.c
+ create mode 100644 drivers/media/platform/qcom/av1e/av1e_firmware.h
+
+diff --git a/drivers/media/platform/qcom/av1e/Kconfig b/drivers/media/platform/qcom/av1e/Kconfig
+index 8eb2a4aca172..fffc710ec0d9 100644
+--- a/drivers/media/platform/qcom/av1e/Kconfig
++++ b/drivers/media/platform/qcom/av1e/Kconfig
+@@ -3,7 +3,10 @@ config VIDEO_QCOM_AV1E
+ 	tristate "Qualcomm AV1E V4L2 encoder driver"
+ 	depends on VIDEO_DEV
+ 	depends on ARCH_QCOM || COMPILE_TEST
++	depends on IOMMU_DMA || COMPILE_TEST
+ 	depends on PM
++	select QCOM_SCM
++	select QCOM_PAS
+ 	select PM_OPP
+ 	help
+ 	  This is a V4L2 stateful memory-to-memory driver for the Qualcomm
+diff --git a/drivers/media/platform/qcom/av1e/Makefile b/drivers/media/platform/qcom/av1e/Makefile
+index 1d941e462a7d..deb8de9474da 100644
+--- a/drivers/media/platform/qcom/av1e/Makefile
++++ b/drivers/media/platform/qcom/av1e/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+-qcom-av1e-y += av1e_probe.o \
++qcom-av1e-y += av1e_firmware.o \
++             av1e_probe.o \
+              av1e_session.o \
+              av1e_vidc.o
+ 
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+index 7f6c2094b478..a4c4fdad51c0 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.h
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -6,12 +6,15 @@
+ #ifndef __AV1E_CORE_H__
+ #define __AV1E_CORE_H__
+ 
++#include <linux/dma-mapping.h>
+ #include <linux/reset.h>
+ #include <media/v4l2-device.h>
+ 
+ struct dev_pm_domain_list;
+ struct device;
+ struct icc_bulk_data;
++struct iommu_domain;
++struct qcom_pas_context;
+ 
+ /* Clocks, named in av1e_clk_names[] */
+ #define AV1E_NUM_CLKS				10
+@@ -37,6 +40,10 @@ enum av1e_icc_path {
+  * @clock_tbl/@clk_count: clocks named in av1e_clk_names[]
+  * @resets: block resets named in av1e_reset_names[]
+  * @pmdomain_tbl/@pd_dev: AV1ECC core GDSC, switched by hand.
++ * @fw_dev: "video-firmware" child device on its own SID, used for the TZ
++ *	carveout mapping when Linux owns the SMMU (EL2). NULL otherwise.
++ * @fw_iommu_domain: @fw_dev IOMMU domain, carveout mapped at IOVA 0
++ * @pas_ctx: TZ PAS context for the firmware image
+  */
+ struct av1e_core {
+ 	struct device *dev;
+@@ -51,6 +58,9 @@ struct av1e_core {
+ 	struct reset_control_bulk_data *resets;
+ 	struct dev_pm_domain_list *pmdomain_tbl;
+ 	struct device *pd_dev;
++	struct device *fw_dev;
++	struct iommu_domain *fw_iommu_domain;
++	struct qcom_pas_context *pas_ctx;
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/av1e/av1e_firmware.c b/drivers/media/platform/qcom/av1e/av1e_firmware.c
+new file mode 100644
+index 000000000000..7fec5f6ad1ac
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/av1e_firmware.c
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++/*
++ * Firmware handling through TZ PAS.
++ *
++ * When Linux runs at EL2 it owns the SMMU, and the carveout has to be mapped
++ * for the firmware stream (DT "video-firmware" child, its own SID) before TZ
++ * releases the core from reset, as qcom_q6v5_pas does for remoteprocs.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/firmware/qcom/qcom_pas.h>
++#include <linux/iommu.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++
++#include "av1e_core.h"
++#include "av1e_firmware.h"
++
++/* Glymur TZ PAS ID */
++#define AV1E_PAS_ID				42
++
++/*
++ * Register the "video-firmware" child and give the firmware SID a paging
++ * domain of its own. The default one may be an identity domain.
++ */
++static int av1e_fw_dev_init(struct av1e_core *core)
++{
++	struct platform_device_info info = {};
++	struct iommu_domain *domain;
++	struct platform_device *pdev;
++	struct device_node *np;
++	int ret;
++
++	np = of_get_child_by_name(core->dev->of_node, "video-firmware");
++	if (!np)
++		return 0;
++
++	info.fwnode = of_fwnode_handle(np);
++	info.parent = core->dev;
++	info.name = np->name;
++	info.dma_mask = DMA_BIT_MASK(32);
++
++	pdev = platform_device_register_full(&info);
++	of_node_put(np);
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++
++	ret = of_dma_configure(&pdev->dev, pdev->dev.of_node, true);
++	if (ret)
++		goto err_unregister;
++
++	domain = iommu_paging_domain_alloc(&pdev->dev);
++	if (IS_ERR(domain)) {
++		ret = PTR_ERR(domain);
++		goto err_unregister;
++	}
++
++	ret = iommu_attach_device(domain, &pdev->dev);
++	if (ret)
++		goto err_domain_free;
++
++	core->fw_dev = &pdev->dev;
++	core->fw_iommu_domain = domain;
++
++	return 0;
++
++err_domain_free:
++	iommu_domain_free(domain);
++err_unregister:
++	platform_device_unregister(pdev);
++
++	return ret;
++}
++
++/* Called from probe once TZ PAS is available: firmware child and PAS context */
++int av1e_fw_init(struct av1e_core *core)
++{
++	struct resource res;
++	int ret;
++
++	ret = of_reserved_mem_region_to_resource(core->dev->of_node, 0, &res);
++	if (ret)
++		return ret;
++
++	ret = av1e_fw_dev_init(core);
++	if (ret)
++		return ret;
++
++	core->pas_ctx = devm_qcom_pas_context_alloc(core->dev, AV1E_PAS_ID,
++						    res.start, resource_size(&res));
++	if (IS_ERR(core->pas_ctx)) {
++		ret = PTR_ERR(core->pas_ctx);
++		core->pas_ctx = NULL;
++		av1e_fw_deinit(core);
++		return ret;
++	}
++
++	core->pas_ctx->use_tzmem = !!core->fw_dev;
++
++	return 0;
++}
++
++void av1e_fw_deinit(struct av1e_core *core)
++{
++	if (!core->fw_dev)
++		return;
++
++	iommu_detach_device(core->fw_iommu_domain, core->fw_dev);
++	iommu_domain_free(core->fw_iommu_domain);
++	platform_device_unregister(to_platform_device(core->fw_dev));
++	core->fw_dev = NULL;
++	core->fw_iommu_domain = NULL;
++}
+diff --git a/drivers/media/platform/qcom/av1e/av1e_firmware.h b/drivers/media/platform/qcom/av1e/av1e_firmware.h
+new file mode 100644
+index 000000000000..54d798a6bbfe
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/av1e_firmware.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#ifndef __AV1E_FIRMWARE_H__
++#define __AV1E_FIRMWARE_H__
++
++struct av1e_core;
++
++int av1e_fw_init(struct av1e_core *core);
++void av1e_fw_deinit(struct av1e_core *core);
++
++#endif
+diff --git a/drivers/media/platform/qcom/av1e/av1e_probe.c b/drivers/media/platform/qcom/av1e/av1e_probe.c
+index e3a2925b8e16..d245d5299832 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_probe.c
++++ b/drivers/media/platform/qcom/av1e/av1e_probe.c
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/interconnect.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -13,6 +15,7 @@
+ #include <linux/reset.h>
+ 
+ #include "av1e_core.h"
++#include "av1e_firmware.h"
+ #include "av1e_vidc.h"
+ 
+ static int av1e_init_icc(struct av1e_core *core)
+@@ -207,6 +210,8 @@ static void av1e_remove(struct platform_device *pdev)
+ 
+ 	v4l2_device_unregister(&core->v4l2_dev);
+ 
++	av1e_fw_deinit(core);
++
+ 	v4l2_device_put(&core->v4l2_dev);
+ }
+ 
+@@ -245,11 +250,29 @@ static int av1e_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_free;
+ 
++	/* The AV1E context bank and all HFI addresses are 32 bit */
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		goto err_free;
++
++	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
++	dma_set_seg_boundary(dev, DMA_BIT_MASK(32));
++
++	/* TZ PAS may not be up yet */
++	if (!qcom_pas_is_available()) {
++		ret = -EPROBE_DEFER;
++		goto err_free;
++	}
++
++	ret = av1e_fw_init(core);
++	if (ret)
++		goto err_free;
++
+ 	platform_set_drvdata(pdev, core);
+ 
+ 	ret = v4l2_device_register(dev, &core->v4l2_dev);
+ 	if (ret)
+-		goto err_free;
++		goto err_fw_deinit;
+ 
+ 	ret = av1e_register_video_device(core);
+ 	if (ret)
+@@ -262,6 +285,8 @@ static int av1e_probe(struct platform_device *pdev)
+ 
+ err_v4l2_unreg:
+ 	v4l2_device_unregister(&core->v4l2_dev);
++err_fw_deinit:
++	av1e_fw_deinit(core);
+ err_free:
+ 	kfree(core);
+ 
+-- 
+2.56.1
+

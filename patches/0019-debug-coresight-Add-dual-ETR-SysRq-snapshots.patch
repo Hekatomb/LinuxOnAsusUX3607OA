@@ -1,0 +1,341 @@
+From ac9e5a0e2ef33b246051c6063ebef271fc7ab979 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Wed, 16 Dec 2026 00:16:00 +0100
+Subject: [PATCH 019/337] debug: coresight: Add dual ETR SysRq snapshots
+
+---
+ .../hwtracing/coresight/coresight-tmc-core.c  | 137 +++++++++++++++++-
+ .../hwtracing/coresight/coresight-tmc-etr.c   | 113 +++++++++++++++
+ drivers/hwtracing/coresight/coresight-tmc.h   |   2 +
+ 3 files changed, 250 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/hwtracing/coresight/coresight-tmc-core.c b/drivers/hwtracing/coresight/coresight-tmc-core.c
+index 0aa794fc948b..6093adea6c75 100644
+--- a/drivers/hwtracing/coresight/coresight-tmc-core.c
++++ b/drivers/hwtracing/coresight/coresight-tmc-core.c
+@@ -9,6 +9,8 @@
+ #include <linux/init.h>
+ #include <linux/types.h>
+ #include <linux/device.h>
++#include <linux/debugfs.h>
++#include <linux/sizes.h>
+ #include <linux/idr.h>
+ #include <linux/io.h>
+ #include <linux/iommu.h>
+@@ -34,6 +36,132 @@
+ #include "coresight-priv.h"
+ #include "coresight-tmc.h"
+ 
++
++/* One independent, immutable 1 MiB snapshot per ETR per driver load. */
++#define ETR_SYSRQ_SIZE SZ_1M
++struct etr_sysrq_slot {
++	struct tmc_drvdata *target;
++	struct dentry *file;
++	unsigned int len;
++	u8 data[ETR_SYSRQ_SIZE];
++};
++
++static struct etr_sysrq_slot etr_sysrq_slots[2];
++static DEFINE_RAW_SPINLOCK(etr_sysrq_lock);
++
++static ssize_t etr_sysrq_read(struct file *file, char __user *data,
++			      size_t count, loff_t *pos)
++{
++	struct etr_sysrq_slot *slot = file->private_data;
++	unsigned int len = smp_load_acquire(&slot->len);
++
++	if (!len)
++		return -ENODATA;
++	return simple_read_from_buffer(data, count, pos, slot->data, len);
++}
++
++static const struct file_operations etr_sysrq_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = etr_sysrq_read,
++	.llseek = default_llseek,
++};
++
++static void etr_sysrq_register(struct tmc_drvdata *d)
++{
++	struct etr_sysrq_slot *slot;
++	unsigned long flags;
++	int i;
++
++	if (d->config_type != TMC_CONFIG_TYPE_ETR)
++		return;
++	if (!strcmp(dev_name(&d->csdev->dev), "tmc_etr0"))
++		i = 0;
++	else if (!strcmp(dev_name(&d->csdev->dev), "tmc_etr1"))
++		i = 1;
++	else
++		return;
++
++	slot = &etr_sysrq_slots[i];
++	slot->file = debugfs_create_file(i ? "glymur-etr1-snapshot" :
++					 "glymur-etr0-snapshot", 0400, NULL,
++					 slot, &etr_sysrq_fops);
++	if (IS_ERR_OR_NULL(slot->file)) {
++		dev_warn(&d->csdev->dev, "ETR SysRq debugfs setup failed\n");
++		return;
++	}
++
++	raw_spin_lock_irqsave(&etr_sysrq_lock, flags);
++	slot->target = d;
++	raw_spin_unlock_irqrestore(&etr_sysrq_lock, flags);
++}
++
++static void etr_sysrq_unregister(struct tmc_drvdata *d)
++{
++	struct etr_sysrq_slot *slot;
++	unsigned long flags;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(etr_sysrq_slots); i++) {
++		slot = &etr_sysrq_slots[i];
++		raw_spin_lock_irqsave(&etr_sysrq_lock, flags);
++		if (slot->target != d) {
++			raw_spin_unlock_irqrestore(&etr_sysrq_lock, flags);
++			continue;
++		}
++		slot->target = NULL;
++		raw_spin_unlock_irqrestore(&etr_sysrq_lock, flags);
++		debugfs_remove(slot->file);
++		slot->file = NULL;
++	}
++}
++
++/* Never wait for either TMC lock; attempt the other sink on failure. */
++static bool etr_sysrq_dump(void)
++{
++	struct etr_sysrq_slot *slot;
++	struct tmc_drvdata *d;
++	unsigned long flags, dflags;
++	u64 rrp[2] = {}, rwp[2] = {};
++	u32 sts[2] = {};
++	int ret[2] = { -ENODEV, -ENODEV };
++	bool active = false;
++	int i;
++
++	if (!raw_spin_trylock_irqsave(&etr_sysrq_lock, flags))
++		return true;
++
++	for (i = 0; i < ARRAY_SIZE(etr_sysrq_slots); i++) {
++		slot = &etr_sysrq_slots[i];
++		d = slot->target;
++		if (!d || coresight_get_mode(d->csdev) == CS_MODE_DISABLED)
++			continue;
++		active = true;
++		if (slot->len) {
++			ret[i] = -EALREADY;
++			continue;
++		}
++		ret[i] = -EBUSY;
++		if (!raw_spin_trylock_irqsave(&d->spinlock, dflags))
++			continue;
++
++		ret[i] = tmc_etr_sysrq_snapshot(d, slot->data,
++					      sizeof(slot->data), &sts[i],
++					      &rrp[i], &rwp[i]);
++		if (ret[i] > 0)
++			smp_store_release(&slot->len, (unsigned int)ret[i]);
++		raw_spin_unlock_irqrestore(&d->spinlock, dflags);
++	}
++	raw_spin_unlock_irqrestore(&etr_sysrq_lock, flags);
++
++	if (active) {
++		for (i = 0; i < ARRAY_SIZE(etr_sysrq_slots); i++)
++			pr_info("ETR%d-SYSRQ: ret=%d sts=%#x rrp=%#llx rwp=%#llx\n",
++				i, ret[i], sts[i], rrp[i], rwp[i]);
++	}
++	return active;
++}
++
+ /* Local Glymur debugging: one successful ETF1 snapshot per driver load. */
+ #define ETF1_SYSRQ_SIZE 4096
+ static struct tmc_drvdata *etf1_sysrq_target;
+@@ -48,6 +176,9 @@ static void etf1_sysrq_dump(u8 key)
+ 	unsigned int len = 0, i;
+ 	int ret = -EBUSY;
+ 
++	if (etr_sysrq_dump())
++		return;
++
+ 	if (!d || atomic_cmpxchg(&etf1_sysrq_busy, 0, 1))
+ 		return;
+ 
+@@ -119,8 +250,8 @@ static void etf1_sysrq_dump(u8 key)
+ 
+ static const struct sysrq_key_op etf1_sysrq_op = {
+ 	.handler = etf1_sysrq_dump,
+-	.help_msg = "dump-etf1(y)",
+-	.action_msg = "Freeze and dump CoreSight ETF1",
++	.help_msg = "dump-etr-or-etf1(y)",
++	.action_msg = "Freeze and snapshot CoreSight ETR/ETF1",
+ 	.enable_mask = SYSRQ_ENABLE_DUMP,
+ };
+ 
+@@ -996,6 +1127,7 @@ static int __tmc_probe(struct device *dev, struct resource *res)
+ 		goto out;
+ 	}
+ 	etf1_sysrq_register(drvdata);
++	etr_sysrq_register(drvdata);
+ 
+ out:
+ 	if (is_tmc_crashdata_valid(drvdata) &&
+@@ -1041,6 +1173,7 @@ static void __tmc_remove(struct device *dev)
+ {
+ 	struct tmc_drvdata *drvdata = dev_get_drvdata(dev);
+ 
++	etr_sysrq_unregister(drvdata);
+ 	etf1_sysrq_unregister(drvdata);
+ 
+ 	/*
+diff --git a/drivers/hwtracing/coresight/coresight-tmc-etr.c b/drivers/hwtracing/coresight/coresight-tmc-etr.c
+index 361a433e6f0c..3333d6110a86 100644
+--- a/drivers/hwtracing/coresight/coresight-tmc-etr.c
++++ b/drivers/hwtracing/coresight/coresight-tmc-etr.c
+@@ -10,6 +10,7 @@
+ #include <linux/iommu.h>
+ #include <linux/idr.h>
+ #include <linux/mutex.h>
++#include <linux/pm_runtime.h>
+ #include <linux/refcount.h>
+ #include <linux/slab.h>
+ #include <linux/types.h>
+@@ -1054,6 +1055,118 @@ static void tmc_sync_etr_buf(struct tmc_drvdata *drvdata)
+ 	etr_buf->ops->sync(etr_buf, rrp, rwp);
+ }
+ 
++
++/*
++ * Local Glymur diagnostic: snapshot an active ETR without stopping its
++ * source CPU or relying on perf teardown. Caller holds drvdata->spinlock.
++ * Keep the copy independent of the live DMA buffer and perf's metadata.
++ */
++int tmc_etr_sysrq_snapshot(struct tmc_drvdata *d, u8 *dst, size_t capacity,
++			  u32 *status, u64 *rrp, u64 *rwp)
++{
++	struct etr_buf *buf = d->etr_buf;
++	struct etr_buf view;
++	struct etr_sg_table *table = NULL;
++	unsigned long offset;
++	long roff = 0, woff = 0;
++	size_t copied = 0;
++	ssize_t n;
++	char *src;
++	u32 ffcr;
++	int ret = -EINVAL;
++
++	if (d->reading || !buf ||
++	    (coresight_get_mode(d->csdev) != CS_MODE_PERF &&
++	     coresight_get_mode(d->csdev) != CS_MODE_SYSFS) ||
++	    !pm_runtime_active(d->csdev->dev.parent))
++		return -EBUSY;
++
++	/* This experiment uses exactly 1 MiB flat or TMC-SG buffers. */
++	if (buf->size <= 0 || buf->size > capacity)
++		return -E2BIG;
++	if (buf->mode != ETR_MODE_FLAT && buf->mode != ETR_MODE_ETR_SG)
++		return -EOPNOTSUPP;
++
++	CS_UNLOCK(d->base);
++	if (!(readl_relaxed(d->base + TMC_CTL) & TMC_CTL_CAPT_EN) ||
++	    readl_relaxed(d->base + TMC_MODE) != TMC_MODE_CIRCULAR_BUFFER)
++		goto out;
++
++	if (!(readl_relaxed(d->base + TMC_FFSR) & TMC_FFSR_FT_STOPPED)) {
++		ffcr = readl_relaxed(d->base + TMC_FFCR) | TMC_FFCR_STOP_ON_FLUSH;
++		writel_relaxed(ffcr, d->base + TMC_FFCR);
++		writel_relaxed(ffcr | BIT(TMC_FFCR_FLUSHMAN_BIT),
++			       d->base + TMC_FFCR);
++		ret = coresight_timeout(&d->csdev->access, TMC_FFCR,
++					TMC_FFCR_FLUSHMAN_BIT, 0);
++		if (ret)
++			goto out;
++	}
++	ret = coresight_timeout(&d->csdev->access, TMC_STS,
++				TMC_STS_TMCREADY_BIT, 1);
++	if (ret)
++		goto out;
++
++	*status = readl_relaxed(d->base + TMC_STS);
++	*rrp = tmc_read_rrp(d);
++	*rwp = tmc_read_rwp(d);
++	ret = -EIO;
++	if (*status & TMC_STS_MEMERR)
++		goto out;
++
++	/* Validate hardware pointers before passing them to DMA sync. */
++	if (buf->mode == ETR_MODE_FLAT) {
++		if (*rrp < buf->hwaddr || *rwp < buf->hwaddr ||
++		    *rrp - buf->hwaddr >= buf->size ||
++		    *rwp - buf->hwaddr >= buf->size ||
++		    (!(*status & TMC_STS_FULL) && *rwp < *rrp))
++			goto out;
++	} else {
++		table = buf->private;
++		roff = tmc_sg_get_data_page_offset(table->sg_table, *rrp);
++		woff = tmc_sg_get_data_page_offset(table->sg_table, *rwp);
++		if (roff < 0 || woff < 0 ||
++		    roff >= buf->size || woff >= buf->size)
++			goto out;
++	}
++
++	view = *buf;
++	view.full = !!(*status & TMC_STS_FULL);
++	if (view.mode == ETR_MODE_FLAT) {
++		view.ops->sync(&view, *rrp, *rwp);
++	} else {
++		/* Sync all pages, including partial pages at either end. */
++		view.offset = roff;
++		view.len = view.full ? view.size :
++			((woff < roff) ? view.size : 0) + woff - roff;
++		tmc_sg_table_sync_data_range(table->sg_table, 0, view.size);
++	}
++	if (view.len <= 0 || view.len > view.size ||
++	    view.offset >= view.size)
++		goto out;
++
++	offset = view.offset;
++	while (copied < view.len) {
++		n = tmc_etr_buf_get_data(&view, offset, view.len - copied, &src);
++		if (n <= 0 || n > view.len - copied ||
++		    n > view.size - offset)
++			goto out;
++		memcpy(dst + copied, src, n);
++		copied += n;
++		offset += n;
++		if (offset == view.size)
++			offset = 0;
++	}
++
++	if (view.full && copied >= CORESIGHT_BARRIER_PKT_SIZE)
++		coresight_insert_barrier_packet((char *)dst);
++	ret = copied;
++	/* Leave hardware stopped. Normal teardown/restart is perf's job. */
++out:
++	CS_LOCK(d->base);
++	return ret;
++}
++
+ static int __tmc_etr_enable_hw(struct tmc_drvdata *drvdata)
+ {
+ 	u32 axictl, sts, ffcr;
+diff --git a/drivers/hwtracing/coresight/coresight-tmc.h b/drivers/hwtracing/coresight/coresight-tmc.h
+index 319a354ede9f..879a2fc79eb6 100644
+--- a/drivers/hwtracing/coresight/coresight-tmc.h
++++ b/drivers/hwtracing/coresight/coresight-tmc.h
+@@ -335,6 +335,8 @@ extern const struct coresight_ops tmc_etf_cs_ops;
+ ssize_t tmc_etb_get_sysfs_trace(struct tmc_drvdata *drvdata,
+ 				loff_t pos, size_t len, char **bufpp);
+ /* ETR functions */
++int tmc_etr_sysrq_snapshot(struct tmc_drvdata *d, u8 *dst, size_t capacity,
++			  u32 *status, u64 *rrp, u64 *rwp);
+ int tmc_read_prepare_etr(struct tmc_drvdata *drvdata);
+ int tmc_read_unprepare_etr(struct tmc_drvdata *drvdata);
+ void tmc_etr_disable_hw(struct tmc_drvdata *drvdata);
+-- 
+2.56.1
+

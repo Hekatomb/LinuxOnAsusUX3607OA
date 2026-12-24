@@ -1,0 +1,37 @@
+From b8ab06e994da1f8a8b772bcfd486093d8925a82f Mon Sep 17 00:00:00 2001
+From: Bibek Kumar Patro <bibek.patro@oss.qualcomm.com>
+Date: Tue, 1 Dec 2026 21:01:44 +0530
+Subject: [PATCH 089/337] arm64: dts: qcom: sm8650: Add GEM_NOC interconnect
+ for adreno SMMU
+
+On SM8650 the Adreno SMMU GPU TCU is a separate hardware block with a
+dedicated alm_gpu_tcu master port on GEM_NOC. Without an explicit
+interconnect bandwidth vote, the GEM_NOC path to DDR can be left
+unvoted during sleep/wakeup transitions, causing intermittent SMMU
+register access failures.
+
+Add the required interconnect to ensure reliable register access.
+
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Signed-off-by: Bibek Kumar Patro <bibek.patro@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/sm8650.dtsi | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8650.dtsi b/arch/arm64/boot/dts/qcom/sm8650.dtsi
+index 86fbb0fd6472..498886d13ddf 100644
+--- a/arch/arm64/boot/dts/qcom/sm8650.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8650.dtsi
+@@ -4412,6 +4412,8 @@ adreno_smmu: iommu@3da0000 {
+ 				      "ahb";
+ 			power-domains = <&gpucc GPU_CX_GDSC>;
+ 			dma-coherent;
++			interconnects = <&gem_noc MASTER_GPU_TCU QCOM_ICC_TAG_ALWAYS
++					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+ 		};
+ 
+ 		ipa: ipa@3f40000 {
+-- 
+2.56.1
+

@@ -1,0 +1,35 @@
+From 21976a588a5d6fa6b97e99a7d9371dea8302cb24 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 14 Dec 2026 04:12:33 +0100
+Subject: [PATCH 034/337] soc: qcom: smem_dramc: Fix DRAM frequency overflow on
+ Glymur
+
+The Glymur v7 parser multiplies a u32 frequency in kHz by 1000 before
+storing the result in an unsigned long. The product overflows at
+4761600 kHz, so dram_frequencies reports 466632704 Hz instead of
+4761600000 Hz on the ASUS Zenbook A14 and A16.
+
+Use 1000UL as in the other parsers so the conversion runs in unsigned
+long arithmetic on arm64.
+
+Recovered from the working tree. Earlier local commit: d118074b9164.
+---
+ drivers/soc/qcom/smem_dramc.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/soc/qcom/smem_dramc.c b/drivers/soc/qcom/smem_dramc.c
+index a1964faf2341..4e37a3532ed9 100644
+--- a/drivers/soc/qcom/smem_dramc.c
++++ b/drivers/soc/qcom/smem_dramc.c
+@@ -344,7 +344,7 @@ static void smem_dram_parse_v7_glymur_data(struct smem_dram *dram, void *data)
+ 		if (freq_entry->freq_khz && freq_entry->enabled) {
+ 			u32 freq_khz = le32_to_cpu(freq_entry->freq_khz);
+ 
+-			dram->frequencies[dram->num_frequencies++] = 1000 * freq_khz;
++			dram->frequencies[dram->num_frequencies++] = 1000UL * freq_khz;
+ 		}
+ 	}
+ }
+-- 
+2.56.1
+

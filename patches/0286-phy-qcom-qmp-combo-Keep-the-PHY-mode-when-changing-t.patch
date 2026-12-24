@@ -1,0 +1,69 @@
+From 8ecb56af3b4bf7659e9233121d6486e5885cd382 Mon Sep 17 00:00:00 2001
+From: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Date: Wed, 9 Dec 2026 13:44:20 +0200
+Subject: [PATCH 286/337] phy: qcom: qmp-combo: Keep the PHY mode when changing
+ the orientation
+
+An orientation change reinitialises the QMPPHY and then powers the USB
+PCS back on whenever USB is initialised, whatever the QMPPHY mode is.
+
+In QMPPHY_MODE_DP_ONLY all four lanes carry DP and qmp_combo_com_init()
+only enables DP mode in the DP_COM block, so the USB PCS does not come
+up and the orientation change logs:
+
+  qcom-qmp-combo-phy fda000.phy: phy initialization timed-out
+
+qmp_combo_reconfigure_phy() already does the same power down and power
+up sequence for a mode switch, and gets this right: it leaves the USB
+PCS alone in DP-only mode and only reinitialises the DP AUX in the modes
+that have DP. Use it for an orientation change too, with the current
+mode, instead of open-coding the sequence.
+
+Like for a mode switch, the DP PHY is now powered down before the common
+block is taken down.
+
+Fixes: 896277138c13 ("phy: qcom: qmp-combo: register a typec mux to change the QMPPHY_MODE")
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 18 ++++++------------
+ 1 file changed, 6 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index a55fdfce535c..12e6ac08a8d0 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -5616,7 +5616,6 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
+ 				      enum typec_orientation orientation)
+ {
+ 	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
+-	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 
+ 	if (qmp->qmpphy_mode == QMPPHY_MODE_USB4) {
+ 		/* QMPPHY has no orientation handling in USB4 mode, don't cache the setting */
+@@ -5630,17 +5629,12 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
+ 	guard(mutex)(&qmp->phy_mutex);
+ 	qmp->orientation = orientation;
+ 
+-	if (qmp->init_count) {
+-		if (qmp->usb_init_count || qmp->usb4_init_count)
+-			qmp_combo_usb_power_off(qmp->usb_phy);
+-		qmp_combo_com_exit(qmp, true);
+-
+-		qmp_combo_com_init(qmp, true);
+-		if (qmp->usb_init_count || qmp->usb4_init_count)
+-			qmp_combo_usb_power_on(qmp->usb_phy);
+-		if (qmp->dp_init_count)
+-			cfg->dp_aux_init(qmp);
+-	}
++	/*
++	 * Reprogram the PHY in its current mode, so that the USB PCS is not
++	 * brought up while all the lanes are routed to DP.
++	 */
++	if (qmp->init_count)
++		qmp_combo_reconfigure_phy(qmp, qmp->qmpphy_mode);
+ 
+ 	return 0;
+ }
+-- 
+2.56.1
+

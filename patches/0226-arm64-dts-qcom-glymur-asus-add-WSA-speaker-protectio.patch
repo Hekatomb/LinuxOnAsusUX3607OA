@@ -1,0 +1,115 @@
+From 4922cf7c2b8f042530182ea10d23c4374eb1d095 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 3 Dec 2026 17:12:13 +0100
+Subject: [PATCH 226/337] arm64: dts: qcom: glymur-asus: add WSA speaker
+ protection VI feedback
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ .../qcom/glymur-asus-zenbook-a14-ux3407na.dts | 11 ++++---
+ .../qcom/glymur-asus-zenbook-a16-ux3607oa.dts | 32 ++++++-------------
+ 2 files changed, 17 insertions(+), 26 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index 5b65eed5e477..d56a695e914c 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -301,8 +301,11 @@ wsa-dai-link {
+ 			link-name = "WSA Playback";
+ 
+ 			codec {
+-				sound-dai = <&left_speaker>, <&right_speaker>,
+-					    <&swr0 0>, <&lpass_wsamacro 0>;
++				sound-dai = <&left_speaker 0>, <&right_speaker 0>,
++					    <&swr0 0>, <&lpass_wsamacro 0>,
++					    <&left_speaker 1>, <&right_speaker 1>,
++					    <&swr0 12>, <&swr0 13>,
++					    <&lpass_wsamacro 2>;
+ 			};
+ 
+ 			cpu {
+@@ -813,7 +816,7 @@ left_speaker: speaker@0,0 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 0>;
+ 		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "SpkrLeft";
+ 		vdd-1p8-supply = <&vreg_l15b0>;
+ 		vdd-io-supply = <&vreg_l18b0>;
+@@ -825,7 +828,7 @@ right_speaker: speaker@0,1 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 1>;
+ 		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "SpkrRight";
+ 		vdd-1p8-supply = <&vreg_l15b0>;
+ 		vdd-io-supply = <&vreg_l18b0>;
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+index c42b56eb60df..40743b6038c0 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+@@ -317,8 +317,14 @@ wsa-dai-link {
+ 			codec {
+ 				sound-dai = <&left_woofer 0>, <&left_tweeter 0>,
+ 					    <&swr0 0>, <&lpass_wsamacro 0>,
+-					    <&right_woofer>, <&right_tweeter>,
+-					    <&swr3 0>, <&lpass_wsa2macro 0>;
++					    <&left_woofer 1>, <&left_tweeter 1>,
++					    <&swr0 12>, <&swr0 13>,
++					    <&lpass_wsamacro 2>,
++					    <&right_woofer 0>, <&right_tweeter 0>,
++					    <&swr3 0>, <&lpass_wsa2macro 0>,
++					    <&right_woofer 1>, <&right_tweeter 1>,
++					    <&swr3 12>, <&swr3 13>,
++					    <&lpass_wsa2macro 2>;
+ 			};
+ 
+ 			cpu {
+@@ -329,24 +335,6 @@ platform {
+ 				sound-dai = <&q6apm>;
+ 			};
+ 		};
+-
+-		wsa-vi-dai-link {
+-			link-name = "WSA VI Capture";
+-
+-			codec {
+-				sound-dai = <&left_woofer 1>, <&left_tweeter 1>,
+-					    <&swr0 12>, <&lpass_wsamacro 2>;
+-			};
+-
+-			cpu {
+-				sound-dai = <&q6apmbedai WSA_CODEC_DMA_TX_0>;
+-			};
+-
+-			platform {
+-				sound-dai = <&q6apm>;
+-			};
+-		};
+-
+ 	};
+ 
+ 	wlan-connector {
+@@ -1036,7 +1024,7 @@ right_woofer: speaker@0,0 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 0>;
+ 		reset-gpios = <&lpass_tlmm 13 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "WooferRight";
+ 		vdd-1p8-supply = <&vreg_l15b_e0>;
+ 		vdd-io-supply = <&vreg_l18b_e0>;
+@@ -1048,7 +1036,7 @@ right_tweeter: speaker@0,1 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 1>;
+ 		reset-gpios = <&lpass_tlmm 13 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "TweeterRight";
+ 		vdd-1p8-supply = <&vreg_l15b_e0>;
+ 		vdd-io-supply = <&vreg_l18b_e0>;
+-- 
+2.56.1
+

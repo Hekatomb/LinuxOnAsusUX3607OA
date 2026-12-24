@@ -1,0 +1,69 @@
+From 61ebc1079825b0b1edcab149895faaff892c6348 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Tue, 15 Dec 2026 19:28:47 +0530
+Subject: [PATCH 061/337] dt-bindings: mfd: pm8008: Make interrupts optional
+
+Some designs integrate the PMIC with the interrupt pin left
+unconnected, deliberately. That of course compromises some
+functionality, but the core function of programming the voltage
+regulators remains there.
+
+Use an allOf: if/then/else to keep interrupt-controller and the
+interrupt-cells count tied together while allowing interrupts to be
+described with either the 'interrupts' or 'interrupts-extended'
+property, matching the existing in-tree qcom,pm8008 users.
+
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Co-developed-by: Jishnu Prakash <jishnu.prakash@oss.qualcomm.com>
+Signed-off-by: Jishnu Prakash <jishnu.prakash@oss.qualcomm.com>
+Signed-off-by: Kamal Wadhwa <kamal.wadhwa@oss.qualcomm.com>
+---
+ .../devicetree/bindings/mfd/qcom,pm8008.yaml   | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/mfd/qcom,pm8008.yaml b/Documentation/devicetree/bindings/mfd/qcom,pm8008.yaml
+index 19db1cec4621..8ea3534890e1 100644
+--- a/Documentation/devicetree/bindings/mfd/qcom,pm8008.yaml
++++ b/Documentation/devicetree/bindings/mfd/qcom,pm8008.yaml
+@@ -113,7 +113,6 @@ properties:
+ required:
+   - compatible
+   - reg
+-  - interrupts
+   - vdd-l1-l2-supply
+   - vdd-l3-l4-supply
+   - vdd-l5-supply
+@@ -122,8 +121,6 @@ required:
+   - gpio-controller
+   - "#gpio-cells"
+   - gpio-ranges
+-  - interrupt-controller
+-  - "#interrupt-cells"
+   - "#thermal-sensor-cells"
+ 
+ allOf:
+@@ -141,6 +138,21 @@ allOf:
+                 regulator-allowed-modes: false
+                 regulator-initial-mode: false
+ 
++  - if:
++      required:
++        - interrupt-controller
++    then:
++      required:
++        - "#interrupt-cells"
++      oneOf:
++        - required:
++            - interrupts
++        - required:
++            - interrupts-extended
++    else:
++      properties:
++        interrupts: false
++
+ additionalProperties: false
+ 
+ examples:
+-- 
+2.56.1
+

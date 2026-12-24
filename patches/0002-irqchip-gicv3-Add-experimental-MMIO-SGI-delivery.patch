@@ -1,0 +1,61 @@
+From f1789d83a638782e9406abf77107e2eb00a6a10c Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 3 Dec 2026 13:28:07 +0100
+Subject: [PATCH 002/337] irqchip/gicv3: Add experimental MMIO SGI delivery
+
+---
+ drivers/irqchip/irq-gic-v3.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/drivers/irqchip/irq-gic-v3.c b/drivers/irqchip/irq-gic-v3.c
+index 94873646d46f..bc0224f4daf4 100644
+--- a/drivers/irqchip/irq-gic-v3.c
++++ b/drivers/irqchip/irq-gic-v3.c
+@@ -1375,6 +1375,19 @@ static void gic_send_sgi(u64 cluster_id, u16 tlist, unsigned int irq)
+ 	gic_write_sgi1r(val);
+ }
+ 
++static bool gic_mmio_sgi __read_mostly;
++
++static int __init gic_mmio_sgi_setup(char *str)
++{
++	int ret = kstrtobool(str, &gic_mmio_sgi);
++
++	if (!ret && gic_mmio_sgi)
++		pr_info("GICv3: Experimental MMIO SGI enabled\n");
++
++	return ret;
++}
++early_param("gicv3.mmio_sgi", gic_mmio_sgi_setup);
++
+ static void gic_ipi_send_mask(struct irq_data *d, const struct cpumask *mask)
+ {
+ 	int cpu;
+@@ -1388,6 +1401,24 @@ static void gic_ipi_send_mask(struct irq_data *d, const struct cpumask *mask)
+ 	 */
+ 	dsb(ishst);
+ 
++	if (unlikely(gic_mmio_sgi)) {
++		for_each_cpu(cpu, mask) {
++			if (!per_cpu_ptr(gic_data.rdists.rdist, cpu)->rd_base)
++				goto sysreg;
++		}
++
++		for_each_cpu(cpu, mask) {
++			void __iomem *base =
++				per_cpu_ptr(gic_data.rdists.rdist, cpu)->rd_base;
++
++			writel_relaxed(BIT(d->hwirq),
++				       base + SZ_64K + GICR_ISPENDR0);
++		}
++
++		return;
++	}
++
++sysreg:
+ 	for_each_cpu(cpu, mask) {
+ 		u64 cluster_id = MPIDR_TO_SGI_CLUSTER_ID(gic_cpu_to_affinity(cpu));
+ 		u16 tlist;
+-- 
+2.56.1
+

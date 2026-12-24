@@ -1,0 +1,212 @@
+From 01c7d8928f9cf5fc09d0d893a468576744509d2f Mon Sep 17 00:00:00 2001
+From: Gopi Chandra Sekhar Reddy Kanala <gopi.kanala@oss.qualcomm.com>
+Date: Sat, 5 Dec 2026 21:29:07 +0530
+Subject: [PATCH 233/337] ASoC: SDCA: add jack ops hooks
+
+Extend sdca_class_ops with two optional hooks so codecs can defer
+enabling their jack-detection hardware to a safe point instead of
+driving it from the static init_table:
+
+ - set_jack: invoked from the class function driver's ASoC .set_jack,
+   just before the jack is registered with sdca_jack_set_jack(). Some
+   devices must not have detection enabled before the machine driver
+   has finished registering the jack, as a detection interrupt raised
+   while the card probe is still deferred cannot be reported. Enabling
+   at this point also means the initial state read by
+   sdca_jack_set_jack() already reflects the hardware, so an accessory
+   present at boot is seen without waiting for a transition.
+ - post_jack_irq_process: invoked from sdca_jack_process() on every
+   jack interrupt, after the status has been read but before it is
+   applied, for devices whose detection hardware has to be
+   reconfigured after each transition.
+
+Wire both into class_function_set_jack() and sdca_jack_process()
+respectively. Failures are reported with dev_warn() and are
+non-fatal, since a failed hardware enable should not prevent the jack
+from being registered.
+
+sdca_jack_process() runs at Function level and has no typed route to
+the device-level sdca_class_drv. drvdata on the SoundWire device
+belongs to the codec driver, which embeds sdca_class_drv in its own
+larger private struct, so reading drvdata back as an sdca_class_drv
+only works while that member happens to sit first. Add a core
+back-pointer to sdca_interrupt_info, and an info back-pointer on each
+sdca_interrupt, so Function-level handlers can reach the owning
+device's ops without touching drvdata at all.
+
+core is optional: it is assigned by the device-level driver after
+allocation, and callers of devm_sdca_irq_allocate() that are not
+sdca_class_drv users simply leave it unset, so sdca_jack_process()
+tolerates a NULL core.
+
+Signed-off-by: Gopi Chandra Sekhar Reddy Kanala <gopi.kanala@oss.qualcomm.com>
+---
+ include/sound/sdca_class.h           | 13 +++++++++++++
+ include/sound/sdca_interrupts.h      |  8 ++++++++
+ sound/soc/sdca/sdca_class.c          |  2 ++
+ sound/soc/sdca/sdca_class_function.c |  8 ++++++++
+ sound/soc/sdca/sdca_interrupts.c     |  4 +++-
+ sound/soc/sdca/sdca_jack.c           | 10 ++++++++++
+ 6 files changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/include/sound/sdca_class.h b/include/sound/sdca_class.h
+index 794a756472cd..073f122633e2 100644
+--- a/include/sound/sdca_class.h
++++ b/include/sound/sdca_class.h
+@@ -26,10 +26,23 @@ struct sdca_function_data;
+  *           DT/non-DisCo platforms.  Called once per SDCA function with
+  *           @dev pointing at that function's device.  Pure data source;
+  *           performs no bus I/O.  Return 0 on success or a negative errno.
++ * @set_jack: called from the class function driver's ASoC .set_jack, just
++ *           before the jack is registered with sdca_jack_set_jack().  Use
++ *           to enable detection hardware that must not be active any
++ *           earlier.  Enabling here means the initial state reported by
++ *           sdca_jack_set_jack() already reflects the hardware.  May be
++ *           NULL.
++ * @post_jack_irq_process: called from sdca_jack_process() on every jack
++ *           interrupt, after the status has been read but before it is
++ *           applied.  Use to reconfigure detection hardware that needs
++ *           updating after each transition.  May be NULL.
+  */
+ struct sdca_class_ops {
+ 	int (*populate_function)(struct device *dev,
+ 				 struct sdca_function_data *function);
++	int (*set_jack)(struct sdw_slave *slave, struct regmap *dev_regmap);
++	int (*post_jack_irq_process)(struct sdw_slave *slave,
++				     struct regmap *dev_regmap);
+ };
+ 
+ struct sdca_class_drv {
+diff --git a/include/sound/sdca_interrupts.h b/include/sound/sdca_interrupts.h
+index 3b30146e21db..fa53ccf27b79 100644
+--- a/include/sound/sdca_interrupts.h
++++ b/include/sound/sdca_interrupts.h
+@@ -16,6 +16,7 @@
+ 
+ struct device;
+ struct snd_soc_component;
++struct sdca_class_drv;
+ struct sdca_function_data;
+ 
+ #define SDCA_MAX_INTERRUPTS 31 /* the last bit is reserved for future extensions */
+@@ -23,6 +24,7 @@ struct sdca_function_data;
+ /**
+  * struct sdca_interrupt - contains information about a single SDCA interrupt
+  * @name: The name of the interrupt.
++ * @info: Pointer to the interrupt information that owns this interrupt.
+  * @dev: Pointer to the Function device.
+  * @device_regmap: Pointer to the IRQ regmap.
+  * @function_regmap: Pointer to the SDCA Function regmap.
+@@ -40,6 +42,7 @@ struct sdca_function_data;
+ struct sdca_interrupt {
+ 	const char *name;
+ 
++	struct sdca_interrupt_info *info;
+ 	struct device *dev;
+ 	struct regmap *device_regmap;
+ 	struct regmap *function_regmap;
+@@ -60,6 +63,9 @@ struct sdca_interrupt {
+  * struct sdca_interrupt_info - contains top-level SDCA interrupt information
+  * @irq_chip: regmap irq chip structure.
+  * @irq_data: regmap irq chip data structure.
++ * @core: Optional pointer to the device-level SDCA class driver owning
++ * this interrupt information, letting Function-level handlers reach the
++ * device's ops.  Left NULL by drivers that do not use sdca_class_drv.
+  * @irqs: Array of data for each individual IRQ.
+  * @irq_lock: Protects access to the list of sdca_interrupt structures.
+  */
+@@ -67,6 +73,8 @@ struct sdca_interrupt_info {
+ 	struct regmap_irq_chip irq_chip;
+ 	struct regmap_irq_chip_data *irq_data;
+ 
++	struct sdca_class_drv *core;
++
+ 	struct sdca_interrupt irqs[SDCA_MAX_INTERRUPTS];
+ 
+ 	struct mutex irq_lock; /* Protect irqs list across functions */
+diff --git a/sound/soc/sdca/sdca_class.c b/sound/soc/sdca/sdca_class.c
+index 7676c9624349..c0fb41af9425 100644
+--- a/sound/soc/sdca/sdca_class.c
++++ b/sound/soc/sdca/sdca_class.c
+@@ -119,6 +119,8 @@ static void class_boot_work(struct work_struct *work)
+ 	if (IS_ERR(drv->irq_info))
+ 		goto err;
+ 
++	drv->irq_info->core = drv;
++
+ 	ret = sdca_dev_register_functions(drv->sdw);
+ 	if (ret)
+ 		goto err;
+diff --git a/sound/soc/sdca/sdca_class_function.c b/sound/soc/sdca/sdca_class_function.c
+index d0b8662133fa..e96ec0722d5e 100644
+--- a/sound/soc/sdca/sdca_class_function.c
++++ b/sound/soc/sdca/sdca_class_function.c
+@@ -212,6 +212,14 @@ static int class_function_set_jack(struct snd_soc_component *component,
+ {
+ 	struct class_function_drv *drv = snd_soc_component_get_drvdata(component);
+ 	struct sdca_class_drv *core = drv->core;
++	int ret;
++
++	if (core->ops && core->ops->set_jack) {
++		ret = core->ops->set_jack(core->sdw, core->dev_regmap);
++		if (ret)
++			dev_warn(component->dev,
++				 "failed to enable hardware jack detection: %d\n", ret);
++	}
+ 
+ 	return sdca_jack_set_jack(core->irq_info, jack);
+ }
+diff --git a/sound/soc/sdca/sdca_interrupts.c b/sound/soc/sdca/sdca_interrupts.c
+index 2c3f16093969..d871c7d6b8a0 100644
+--- a/sound/soc/sdca/sdca_interrupts.c
++++ b/sound/soc/sdca/sdca_interrupts.c
+@@ -648,8 +648,10 @@ struct sdca_interrupt_info *devm_sdca_irq_allocate(struct device *sdev,
+ 
+ 	info->irq_chip = sdca_irq_chip;
+ 
+-	for (i = 0; i < ARRAY_SIZE(info->irqs); i++)
++	for (i = 0; i < ARRAY_SIZE(info->irqs); i++) {
++		info->irqs[i].info = info;
+ 		info->irqs[i].device_regmap = regmap;
++	}
+ 
+ 	ret = devm_mutex_init(sdev, &info->irq_lock);
+ 	if (ret)
+diff --git a/sound/soc/sdca/sdca_jack.c b/sound/soc/sdca/sdca_jack.c
+index 73f8067906a9..8c9ca3b51d27 100644
+--- a/sound/soc/sdca/sdca_jack.c
++++ b/sound/soc/sdca/sdca_jack.c
+@@ -19,6 +19,7 @@
+ #include <sound/control.h>
+ #include <sound/jack.h>
+ #include <sound/sdca.h>
++#include <sound/sdca_class.h>
+ #include <sound/sdca_function.h>
+ #include <sound/sdca_interrupts.h>
+ #include <sound/sdca_jack.h>
+@@ -36,6 +37,7 @@ int sdca_jack_process(struct sdca_interrupt *interrupt)
+ {
+ 	struct device *dev = interrupt->dev;
+ 	struct snd_soc_component *component = interrupt->component;
++	struct sdca_class_drv *core = interrupt->info->core;
+ 	struct snd_soc_card *card = component->card;
+ 	struct rw_semaphore *rwsem = &card->snd_card->controls_rwsem;
+ 	struct jack_state *state = interrupt->priv;
+@@ -82,6 +84,14 @@ int sdca_jack_process(struct sdca_interrupt *interrupt)
+ 
+ 	dev_dbg(dev, "%s: %#x\n", interrupt->name, val);
+ 
++	/* core is unset on devices that are not sdca_class_drv users */
++	if (core && core->ops && core->ops->post_jack_irq_process) {
++		ret = core->ops->post_jack_irq_process(core->sdw,
++						       core->dev_regmap);
++		if (ret)
++			dev_warn(dev, "jack post-process failed: %d\n", ret);
++	}
++
+ 	ucontrol = kzalloc_obj(*ucontrol);
+ 	if (!ucontrol)
+ 		return -ENOMEM;
+-- 
+2.56.1
+

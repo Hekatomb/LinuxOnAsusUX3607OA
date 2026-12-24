@@ -1,0 +1,27 @@
+From b3ea9e21734189347e6d280fd8dc5219448a9288 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 14 Dec 2026 16:27:46 +0100
+Subject: [PATCH 005/337] arm64: dts: qcom: glymur: Fix PDC extended SPI
+ mapping
+
+Fixes: i2c_hid_of 10-0017: device did not ack reset within 1000 ms
+---
+ arch/arm64/boot/dts/qcom/glymur.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+index 8e3b388a7047..0f43768e11ae 100644
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -5880,7 +5880,7 @@ pdc: interrupt-controller@b220000 {
+ 					  <130 717 12>,
+ 					  <142 251 5>,
+ 					  <147 796 16>,
+-					  <171 4104 36>;
++					  <171 4136 36>;
+ 			#interrupt-cells = <2>;
+ 			interrupt-parent = <&intc>;
+ 			interrupt-controller;
+-- 
+2.56.1
+

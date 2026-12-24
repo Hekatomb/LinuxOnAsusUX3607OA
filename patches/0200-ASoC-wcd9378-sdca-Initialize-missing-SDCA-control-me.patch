@@ -1,0 +1,331 @@
+From b3e4e567043ce3f634247ced0e7b3314c79fa85d Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 30 Nov 2026 15:08:20 +0100
+Subject: [PATCH 200/337] ASoC: wcd9378-sdca: Initialize missing SDCA control
+ metadata
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ sound/soc/codecs/wcd9378-sdca.c | 52 +++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/sound/soc/codecs/wcd9378-sdca.c b/sound/soc/codecs/wcd9378-sdca.c
+index 9a17023af668..356688ab84a6 100644
+--- a/sound/soc/codecs/wcd9378-sdca.c
++++ b/sound/soc/codecs/wcd9378-sdca.c
+@@ -233,50 +233,64 @@ static int ctrl_ot236_dp_vals[] = { 0x5 };
+ /* Entity 0 (Function) Controls */
+ static struct sdca_control entity0_controls[] = {
+ 	{ .sel = 0x1,  .mode = SDCA_ACCESS_MODE_RW,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BITMAP,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_COMMIT_GROUP_MASK_NAME },
+ 	{ .sel = 0x4,  .mode = SDCA_ACCESS_MODE_DC,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BCD,
+ 	  .values = ctrl_fun_sdca_ver_vals, .has_fixed = true,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_FUNCTION_SDCA_VERSION_NAME },
+ 	{ .sel = 0x5,  .mode = SDCA_ACCESS_MODE_DC,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_SPEC_ENCODED_VALUE,
+ 	  .values = ctrl_fun_type_vals, .has_fixed = true,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_FUNCTION_TYPE_NAME },
+ 	{ .sel = 0x6,  .mode = SDCA_ACCESS_MODE_DC,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .values = ctrl_fun_man_id_vals, .has_fixed = true,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_FUNCTION_MANUFACTURER_ID_NAME },
+ 	{ .sel = 0x7,  .mode = SDCA_ACCESS_MODE_DC,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .values = ctrl_fun_id_vals, .has_fixed = true,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_FUNCTION_ID_NAME },
+ 	{ .sel = 0x8,  .mode = SDCA_ACCESS_MODE_DC,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BCD,
+ 	  .values = ctrl_fun_ver_vals, .has_fixed = true,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_FUNCTION_VERSION_NAME },
+ 	{ .sel = 0x9,  .mode = SDCA_ACCESS_MODE_RO,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_FUNCTION_EXTENSION_ID_NAME },
+ 	{ .sel = 0xa,  .mode = SDCA_ACCESS_MODE_RO,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BCD,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_FUNCTION_EXTENSION_VERSION_NAME },
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_RW1C, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BITMAP,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_FUNCTION_STATUS_NAME },
+ 	{ .sel = 0x11, .mode = SDCA_ACCESS_MODE_RW1S, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BITMAP,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_FUNCTION_ACTION_NAME },
+ 	{ .sel = 0x2c, .mode = SDCA_ACCESS_MODE_RO,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_DEVICE_MANUFACTURER_ID_NAME },
+ 	{ .sel = 0x2d, .mode = SDCA_ACCESS_MODE_RO,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_DEVICE_PART_ID_NAME },
+ 	{ .sel = 0x2e, .mode = SDCA_ACCESS_MODE_RO,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BCD,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_DEVICE_VERSION_NAME },
+ 	{ .sel = 0x2f, .mode = SDCA_ACCESS_MODE_DC,   .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BCD,
+ 	  .values = ctrl_dev_sdca_ver_vals, .has_fixed = true,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_DEVICE_SDCA_VERSION_NAME },
+@@ -285,18 +299,22 @@ static struct sdca_control entity0_controls[] = {
+ /* Entity 1 (IT 41) Controls */
+ static struct sdca_control entity_it41_controls[] = {
+ 	{ .sel = 0x4,  .mode = SDCA_ACCESS_MODE_RW, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .range = { .cols = 0x7, .rows = 0x1, .data = range_it41_usage_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_USAGE_NAME },
+ 	{ .sel = 0x8,  .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 32, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_it41_latency_vals, .has_fixed = true, .label = SDCA_CTL_LATENCY_NAME },
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .values = ctrl_it41_cluster_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x2, .rows = 0x1, .data = range_it41_cluster_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_CLUSTERINDEX_NAME },
+ 	{ .sel = 0x11, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_DP_INDEX,
+ 	  .values = ctrl_it41_dp_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x10, .rows = 0x4, .data = range_it41_dp_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -306,6 +324,7 @@ static struct sdca_control entity_it41_controls[] = {
+ /* Entity 2 (CS 41) Controls */
+ static struct sdca_control entity_cs41_controls[] = {
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .values = ctrl_cs41_sr_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x2, .rows = 0x1, .data = range_cs41_sr_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -321,6 +340,7 @@ static struct sdca_entity *entity_mfpu21_sources[] = {
+ static struct sdca_control entity_mfpu21_controls[] = {
+ 	{ .sel = SDCA_CTL_MFPU_BYPASS, .mode = SDCA_ACCESS_MODE_DC,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 1, .type = SDCA_CTL_DATATYPE_ONEBIT,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .has_reset = true, .reset = 1,
+ 	  .values = ctrl_mfpu21_bypass_vals, .has_fixed = true, .label = SDCA_CTL_BYPASS_NAME },
+@@ -332,13 +352,16 @@ static struct sdca_entity *entity_xu42_sources[] = { &wcd9378_sdca_entities[QSJ_
+ static struct sdca_control entity_xu42_controls[] = {
+ 	{ .sel = SDCA_CTL_XU_BYPASS, .mode = SDCA_ACCESS_MODE_RW,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 1, .type = SDCA_CTL_DATATYPE_ONEBIT,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .has_reset = true, .reset = 1,
+ 	  .label = SDCA_CTL_BYPASS_NAME },
+ 	{ .sel = 0x7, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_xu42_id_vals, .has_fixed = true, .label = SDCA_CTL_XU_ID_NAME },
+ 	{ .sel = 0x8, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BCD,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_xu42_ver_vals, .has_fixed = true, .label = SDCA_CTL_XU_VERSION_NAME },
+ };
+@@ -356,6 +379,7 @@ static struct sdca_entity *entity_su43_sources[] = { &wcd9378_sdca_entities[QSJ_
+ static struct sdca_control entity_su43_controls[] = {
+ 	{ .sel = 0x1, .mode = SDCA_ACCESS_MODE_RO, .layers = SDCA_ACCESS_LAYER_DEVICE,
+ 	  .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .range = { .cols = 0x1, .rows = 0x2, .data = range_su_sel_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_SELECTOR_NAME },
+@@ -367,6 +391,7 @@ static struct sdca_entity *entity_su45_sources[] = { &wcd9378_sdca_entities[QSJ_
+ static struct sdca_control entity_su45_controls[] = {
+ 	{ .sel = 0x1, .mode = SDCA_ACCESS_MODE_RO, .layers = SDCA_ACCESS_LAYER_DEVICE,
+ 	  .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .range = { .cols = 0x1, .rows = 0x2, .data = range_su_sel_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_SELECTOR_NAME },
+@@ -390,12 +415,14 @@ static struct sdca_pde_delay pde47_delays[] = {
+ static struct sdca_control entity_pde47_controls[] = {
+ 	{ .sel = SDCA_CTL_PDE_REQUESTED_PS, .mode = SDCA_ACCESS_MODE_RW,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .type = SDCA_CTL_DATATYPE_SPEC_ENCODED_VALUE,
+ 	  .nbits = 8,
+ 	  .range = { .cols = 0x1, .rows = 0x2, .data = range_pde_req_ps_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .has_reset = true, .reset = 3,
+ 	  .label = SDCA_CTL_REQUESTED_PS_NAME },
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_RO, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_SPEC_ENCODED_VALUE,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_ACTUAL_PS_NAME },
+ 	/*
+@@ -440,6 +467,7 @@ static struct sdca_ge_mode ge35_modes[] = {
+ static struct sdca_control entity_ge35_controls[] = {
+ 	{ .sel = SDCA_CTL_GE_SELECTED_MODE, .mode = SDCA_ACCESS_MODE_RW,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .range = { .cols = 0x2, .rows = 0x4, .data = range_ge35_mode_data },
+ 	  .has_reset = true, .reset = 0,
+@@ -452,18 +480,22 @@ static struct sdca_control entity_ge35_controls[] = {
+ 
+ static struct sdca_control entity_it131_controls[] = {
+ 	{ .sel = 0x4,  .mode = SDCA_ACCESS_MODE_RW, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .range = { .cols = 0x7, .rows = 0x1, .data = range_it131_usage_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_USAGE_NAME },
+ 	{ .sel = 0x8,  .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 32, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_it131_latency_vals, .has_fixed = true, .label = SDCA_CTL_LATENCY_NAME },
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .values = ctrl_it131_cluster_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x2, .rows = 0x1, .data = range_it131_cluster_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_CLUSTERINDEX_NAME },
+ 	{ .sel = 0x11, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_DP_INDEX,
+ 	  .values = ctrl_it131_dp_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x10, .rows = 0x4, .data = range_it131_dp_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -473,6 +505,7 @@ static struct sdca_control entity_it131_controls[] = {
+ /* Entity 0xe (CS 131) Controls */
+ static struct sdca_control entity_cs131_controls[] = {
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .values = ctrl_cs131_sr_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x2, .rows = 0x1, .data = range_cs131_sr_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -482,19 +515,23 @@ static struct sdca_control entity_cs131_controls[] = {
+ /* Entity 0xf (IT 33) - headset mic input */
+ static struct sdca_control entity_it33_controls[] = {
+ 	{ .sel = 0x3,  .mode = SDCA_ACCESS_MODE_RW, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_SPEC_ENCODED_VALUE,
+ 	  .values = ctrl_it33_micbias_vals, .has_default = true,
+ 	  .range = { .cols = 0x1, .rows = 0x1, .data = range_it33_micbias_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_MIC_BIAS_NAME },
+ 	{ .sel = 0x4,  .mode = SDCA_ACCESS_MODE_RW, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .range = { .cols = 0x7, .rows = 0x1, .data = range_it33_usage_data },
+ 	  .has_reset = true,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_USAGE_NAME },
+ 	{ .sel = 0x8,  .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 32, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_it33_latency_vals, .has_fixed = true, .label = SDCA_CTL_LATENCY_NAME },
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .values = ctrl_it33_cluster_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x2, .rows = 0x1, .data = range_it33_cluster_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -512,12 +549,14 @@ static struct sdca_pde_delay pde34_delays[] = {
+ static struct sdca_control entity_pde34_controls[] = {
+ 	{ .sel = SDCA_CTL_PDE_REQUESTED_PS, .mode = SDCA_ACCESS_MODE_RW,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .type = SDCA_CTL_DATATYPE_SPEC_ENCODED_VALUE,
+ 	  .nbits = 8,
+ 	  .range = { .cols = 0x1, .rows = 0x2, .data = range_pde_req_ps_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .has_reset = true, .reset = 3,
+ 	  .label = SDCA_CTL_REQUESTED_PS_NAME },
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_RO, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_SPEC_ENCODED_VALUE,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .is_volatile = true, .label = SDCA_CTL_ACTUAL_PS_NAME },
+ };
+@@ -563,6 +602,7 @@ static struct sdca_entity *entity_su35_sources[] = { &wcd9378_sdca_entities[QSJ_
+  */
+ static struct sdca_control entity_su35_controls[] = {
+ 	{ .sel = 0x1, .mode = SDCA_ACCESS_MODE_RW, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .range = { .cols = 0x1, .rows = 0x2, .data = range_su_sel_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_SELECTOR_NAME },
+@@ -575,13 +615,16 @@ static struct sdca_control entity_xu36_controls[] = {
+ 	/* bypass=1: pass mic signal through XU36 without proprietary processing */
+ 	{ .sel = SDCA_CTL_XU_BYPASS, .mode = SDCA_ACCESS_MODE_RW,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 1, .type = SDCA_CTL_DATATYPE_ONEBIT,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .has_reset = true, .reset = 1,
+ 	  .values = ctrl_xu36_bypass_vals, .has_default = true, .label = SDCA_CTL_BYPASS_NAME },
+ 	{ .sel = 0x7, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_xu36_id_vals, .has_fixed = true, .label = SDCA_CTL_XU_ID_NAME },
+ 	{ .sel = 0x8, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BCD,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_xu36_ver_vals, .has_fixed = true, .label = SDCA_CTL_XU_VERSION_NAME },
+ };
+@@ -589,6 +632,7 @@ static struct sdca_control entity_xu36_controls[] = {
+ /* Entity 0x15 (CS 36) Controls */
+ static struct sdca_control entity_cs36_controls[] = {
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .values = ctrl_cs36_sr_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x2, .rows = 0x1, .data = range_cs36_sr_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -600,13 +644,16 @@ static struct sdca_entity *entity_ot36_sources[] = { &wcd9378_sdca_entities[QSJ_
+ 
+ static struct sdca_control entity_ot36_controls[] = {
+ 	{ .sel = 0x4,  .mode = SDCA_ACCESS_MODE_RW, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .range = { .cols = 0x7, .rows = 0x1, .data = range_ot36_usage_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_USAGE_NAME },
+ 	{ .sel = 0x8,  .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 32, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_ot36_latency_vals, .has_fixed = true, .label = SDCA_CTL_LATENCY_NAME },
+ 	{ .sel = 0x11, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_DP_INDEX,
+ 	  .values = ctrl_ot36_dp_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x10, .rows = 0x4, .data = range_ot36_dp_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -617,6 +664,7 @@ static struct sdca_control entity_ot36_controls[] = {
+ static struct sdca_control entity_mfpu236_controls[] = {
+ 	{ .sel = SDCA_CTL_MFPU_BYPASS, .mode = SDCA_ACCESS_MODE_DC,
+ 	  .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 1, .type = SDCA_CTL_DATATYPE_ONEBIT,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .has_reset = true, .reset = 1,
+ 	  .values = ctrl_mfpu236_bypass_vals, .has_fixed = true, .label = SDCA_CTL_BYPASS_NAME },
+@@ -625,6 +673,7 @@ static struct sdca_control entity_mfpu236_controls[] = {
+ /* Entity 0x18 (CS 236) Controls */
+ static struct sdca_control entity_cs236_controls[] = {
+ 	{ .sel = 0x10, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .values = ctrl_cs236_sr_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x2, .rows = 0x1, .data = range_cs236_sr_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -636,13 +685,16 @@ static struct sdca_entity *entity_ot236_sources[] = { &wcd9378_sdca_entities[QSJ
+ 
+ static struct sdca_control entity_ot236_controls[] = {
+ 	{ .sel = 0x4,  .mode = SDCA_ACCESS_MODE_RW, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 8, .type = SDCA_CTL_DATATYPE_BYTEINDEX,
+ 	  .range = { .cols = 0x7, .rows = 0x1, .data = range_ot236_usage_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_USAGE_NAME },
+ 	{ .sel = 0x8,  .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 32, .type = SDCA_CTL_DATATYPE_INTEGER,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .values = ctrl_ot236_latency_vals, .has_fixed = true, .label = SDCA_CTL_LATENCY_NAME },
+ 	{ .sel = 0x11, .mode = SDCA_ACCESS_MODE_DC, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .nbits = 16, .type = SDCA_CTL_DATATYPE_DP_INDEX,
+ 	  .values = ctrl_ot236_dp_vals, .has_fixed = true,
+ 	  .range = { .cols = 0x10, .rows = 0x4, .data = range_ot236_dp_data },
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+-- 
+2.56.1
+

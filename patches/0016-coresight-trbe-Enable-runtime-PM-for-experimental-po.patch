@@ -1,0 +1,51 @@
+From 3042b0f173f990443b9fcf7a5c029a3aab6ca86c Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Wed, 2 Dec 2026 22:41:22 +0100
+Subject: [PATCH 016/337] coresight: trbe: Enable runtime PM for experimental
+ polling sink
+
+---
+ drivers/hwtracing/coresight/coresight-trbe.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/hwtracing/coresight/coresight-trbe.c b/drivers/hwtracing/coresight/coresight-trbe.c
+index 37f17ec800b1..44b78fd7787b 100644
+--- a/drivers/hwtracing/coresight/coresight-trbe.c
++++ b/drivers/hwtracing/coresight/coresight-trbe.c
+@@ -23,6 +23,7 @@
+ #include <linux/fs.h>
+ #include <linux/timekeeping.h>
+ #include <linux/mutex.h>
++#include <linux/pm_runtime.h>
+ #include <linux/sizes.h>
+ #include <linux/vmalloc.h>
+ 
+@@ -2062,7 +2063,15 @@ static int trbe_poll_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, poll);
++
++	ret = pm_runtime_set_active(dev);
++	if (ret)
++		goto remove_debugfs;
++
++	pm_runtime_enable(dev);
++
+ 	coresight_set_percpu_sink(0, poll->csdev);
++
+ 	dev_info(dev, "registered experimental CPU0 circular sink, no IRQ\n");
+ 	return 0;
+ 
+@@ -2084,6 +2093,9 @@ static void trbe_poll_remove(struct platform_device *pdev)
+ 	coresight_set_percpu_sink(0, NULL);
+ 	coresight_unregister(poll->csdev);
+ 	/* Never release memory potentially still targeted by TRBE. */
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_set_suspended(&pdev->dev);
++
+ 	if (!WARN_ON(active))
+ 		vfree(poll->buffer);
+ }
+-- 
+2.56.1
+

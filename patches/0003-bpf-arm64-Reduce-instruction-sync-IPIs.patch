@@ -1,0 +1,286 @@
+From 806e2afbe52a97250a6130fcbe93bd66cec6c463 Mon Sep 17 00:00:00 2001
+From: Xu Kuohai <xukuohai@huawei.com>
+Date: Fri, 11 Dec 2026 12:59:14 +0000
+Subject: [PATCH 003/337] bpf, arm64: Reduce instruction sync IPIs
+
+On arm64, instruction sync broadcasts IPIs to all online CPUs. A BPF
+program with multiple subprograms can trigger this synchronization
+once for every subprogram during loading. Populating a struct_ops map
+triggers one broadcast per callback. Freeing a BPF image broadcasts
+to invalidate text that nothing can execute.
+
+For prog loading, batch the multiple subprog IPIs into one IPI after
+all subprogs are JITed
+
+For struct_ops, change the per-callback IPI to a per-page IPI, since
+a struct_ops map has at most 8 trampoline image pages.
+
+For the free path, the IPI is not needed since the freed image is not
+used by anyone before it is reallocated, and the reallocation path
+sends its own IPI, so remove this unnecessary IPI on the free path.
+
+IPI broadcasts before and after:
+
+                                before  after
+  ----------------------------  ------  ------
+  load a prog with N subprogs   N       1
+  free it                       N       0
+  struct_ops map with M progs   M       1 per image page
+  update of a trampoline        1       1
+
+N counts the main prog.
+
+Benchmarked the following cases on arm64 KVM guests with 16, 32 and 64
+vCPUs, latency in usecs,
+
+- prog load: load and close a socket-filter program with 64 subprogs in a
+  loop for 20 sec. Measure the bpf_prog_load() syscall latency.
+
+avg (us), lower is better:
+
+              before  after
+  ----------  ------  ------
+  16 vCPU     10323   5384
+  32 vCPU     15433   5457
+  64 vCPU     24812   5735
+
+p99 (us):
+
+              before  after
+  ----------  ------  ------
+  16 vCPU     19512   9733
+  32 vCPU     25967   13342
+  64 vCPU     34967   15382
+
+- struct_ops: create and destroy a struct_ops map with 4 callbacks in a
+  loop for 20 sec. Measure the bpf_map__attach_struct_ops() latency.
+
+avg (us):
+
+              before  after
+  ----------  ------  ------
+  16 vCPU     343     160
+  32 vCPU     636     227
+  64 vCPU     1322    381
+
+p99 (us):
+
+              before  after
+  ----------  ------  ------
+  16 vCPU     464     217
+  32 vCPU     757     319
+  64 vCPU     1769    464
+
+- cbpf filter churn: cpus/2 processes attach a cBPF filter to 256 sockets
+  and close them in a loop for 20 sec, while one more process attaches a
+  filter every msec. Measure the setsockopt(SO_ATTACH_FILTER) latency of
+  this once-per-msec process.
+
+avg (us):
+
+              before  after
+  ----------  ------  ------
+  16 vCPU     186     140
+  32 vCPU     292     232
+  64 vCPU     487     415
+
+p99 (us):
+
+              before  after
+  ----------  ------  ------
+  16 vCPU     554     184
+  32 vCPU     2945    401
+  64 vCPU     6762    988
+
+Signed-off-by: Xu Kuohai <xukuohai@huawei.com>
+---
+ arch/arm64/include/asm/text-patching.h |  3 ++-
+ arch/arm64/kernel/patching.c           | 20 +++++++++++++++-----
+ arch/arm64/net/bpf_jit_comp.c          | 15 +++++++++++++--
+ include/linux/bpf.h                    |  5 +++++
+ kernel/bpf/core.c                      |  8 ++++++++
+ kernel/bpf/dispatcher.c                |  1 +
+ 6 files changed, 44 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm64/include/asm/text-patching.h b/arch/arm64/include/asm/text-patching.h
+index 587bdb91ab7a..33d4ebe9686c 100644
+--- a/arch/arm64/include/asm/text-patching.h
++++ b/arch/arm64/include/asm/text-patching.h
+@@ -8,8 +8,9 @@ int aarch64_insn_read(void *addr, u32 *insnp);
+ int aarch64_insn_write(void *addr, u32 insn);
+ 
+ int aarch64_insn_write_literal_u64(void *addr, u64 val);
+-void *aarch64_insn_set(void *dst, u32 insn, size_t len);
++void *aarch64_insn_set_nosync(void *dst, u32 insn, size_t len);
+ void *aarch64_insn_copy(void *dst, void *src, size_t len);
++void *aarch64_insn_copy_nosync(void *dst, void *src, size_t len);
+ 
+ int aarch64_insn_patch_text_nosync(void *addr, u32 insn);
+ int aarch64_insn_patch_text(void *addrs[], u32 insns[], int cnt);
+diff --git a/arch/arm64/kernel/patching.c b/arch/arm64/kernel/patching.c
+index 09f019c6547a..ab49656a808a 100644
+--- a/arch/arm64/kernel/patching.c
++++ b/arch/arm64/kernel/patching.c
+@@ -126,7 +126,7 @@ static void *__text_poke(text_poke_f func, void *addr, void *src, size_t len)
+ 	}
+ 	raw_spin_unlock_irqrestore(&patch_lock, flags);
+ 
+-	flush_icache_range((uintptr_t)addr, (uintptr_t)addr + len);
++	caches_clean_inval_pou((uintptr_t)addr, (uintptr_t)addr + len);
+ 
+ 	return addr;
+ }
+@@ -144,14 +144,15 @@ static void text_poke_memset(void *dst, void *src, size_t patched, size_t len)
+ }
+ 
+ /**
+- * aarch64_insn_copy - Copy instructions into (an unused part of) RX memory
++ * aarch64_insn_copy_nosync - Copy instructions into (an unused part of) RX memory
+  * @dst: address to modify
+  * @src: source of the copy
+  * @len: length to copy
+  *
+  * Useful for JITs to dump new code blocks into unused regions of RX memory.
++ * The caller has to sync all CPUs before the new instructions can run.
+  */
+-noinstr void *aarch64_insn_copy(void *dst, void *src, size_t len)
++noinstr void *aarch64_insn_copy_nosync(void *dst, void *src, size_t len)
+ {
+ 	/* A64 instructions must be word aligned */
+ 	if ((uintptr_t)dst & 0x3)
+@@ -160,15 +161,24 @@ noinstr void *aarch64_insn_copy(void *dst, void *src, size_t len)
+ 	return __text_poke(text_poke_memcpy, dst, src, len);
+ }
+ 
++noinstr void *aarch64_insn_copy(void *dst, void *src, size_t len)
++{
++	dst = aarch64_insn_copy_nosync(dst, src, len);
++	if (dst)
++		kick_all_cpus_sync();
++	return dst;
++}
++
+ /**
+- * aarch64_insn_set - memset for RX memory regions.
++ * aarch64_insn_set_nosync - memset for RX memory regions.
+  * @dst: address to modify
+  * @insn: value to set
+  * @len: length of memory region.
+  *
+  * Useful for JITs to fill regions of RX memory with illegal instructions.
++ * Other CPUs are not forced to refetch. Nothing is supposed to run there.
+  */
+-noinstr void *aarch64_insn_set(void *dst, u32 insn, size_t len)
++noinstr void *aarch64_insn_set_nosync(void *dst, u32 insn, size_t len)
+ {
+ 	if ((uintptr_t)dst & 0x3)
+ 		return NULL;
+diff --git a/arch/arm64/net/bpf_jit_comp.c b/arch/arm64/net/bpf_jit_comp.c
+index bee2d3f6b868..adaffc68cb9f 100644
+--- a/arch/arm64/net/bpf_jit_comp.c
++++ b/arch/arm64/net/bpf_jit_comp.c
+@@ -273,7 +273,7 @@ static void jit_fill_hole(void *area, unsigned int size)
+ 
+ int bpf_arch_text_invalidate(void *dst, size_t len)
+ {
+-	if (!aarch64_insn_set(dst, AARCH64_BREAK_FAULT, len))
++	if (!aarch64_insn_set_nosync(dst, AARCH64_BREAK_FAULT, len))
+ 		return -EINVAL;
+ 
+ 	return 0;
+@@ -2576,11 +2576,18 @@ bool bpf_jit_supports_arena_args(void)
+ 
+ void *bpf_arch_text_copy(void *dst, void *src, size_t len)
+ {
+-	if (!aarch64_insn_copy(dst, src, len))
++	if (!aarch64_insn_copy_nosync(dst, src, len))
+ 		return ERR_PTR(-EINVAL);
+ 	return dst;
+ }
+ 
++void bpf_arch_text_synchronize(void)
++{
++	/* The task may have migrated since the last text copy */
++	isb();
++	kick_all_cpus_sync();
++}
++
+ u64 bpf_jit_alloc_exec_limit(void)
+ {
+ 	return VMALLOC_END - VMALLOC_START;
+@@ -3216,6 +3223,8 @@ void arch_free_bpf_trampoline(void *image, unsigned int size)
+ 
+ int arch_protect_bpf_trampoline(void *image, unsigned int size)
+ {
++	/* All trampolines of the image are copied and none of them runs yet */
++	bpf_arch_text_synchronize();
+ 	return 0;
+ }
+ 
+@@ -3249,6 +3258,8 @@ int arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *ro_image,
+ 	if (ret)
+ 		goto out;
+ 	ret = prepare_trampoline(&ctx, im, tnodes, func_addr, m, &aaux, flags);
++	if (ret < 0)
++		goto out;
+ 
+ 	if (ret > 0 && validate_code(&ctx) < 0) {
+ 		ret = -EINVAL;
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index a6976776e90b..5449ab2d8540 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -4325,7 +4325,12 @@ int bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
+ void bpf_arch_poke_desc_update(struct bpf_jit_poke_descriptor *poke,
+ 			       struct bpf_prog *new, struct bpf_prog *old);
+ 
++/*
++ * Other CPUs may still hold old insns after bpf_arch_text_copy().
++ * Call bpf_arch_text_synchronize() once before the new text can run.
++ */
+ void *bpf_arch_text_copy(void *dst, void *src, size_t len);
++void bpf_arch_text_synchronize(void);
+ int bpf_arch_text_invalidate(void *dst, size_t len);
+ 
+ struct btf_id_set;
+diff --git a/kernel/bpf/core.c b/kernel/bpf/core.c
+index 6742f5be8658..4f67577a426d 100644
+--- a/kernel/bpf/core.c
++++ b/kernel/bpf/core.c
+@@ -200,6 +200,10 @@ void bpf_prog_jit_attempt_done(struct bpf_prog *prog)
+ 
+ 	kfree(prog->aux->kfunc_tab);
+ 	prog->aux->kfunc_tab = NULL;
++
++	/* Once for the images of all subprogs */
++	if (prog->jited)
++		bpf_arch_text_synchronize();
+ }
+ 
+ /* The jit engine is responsible to provide an array
+@@ -3607,6 +3611,10 @@ void * __weak bpf_arch_text_copy(void *dst, void *src, size_t len)
+ 	return ERR_PTR(-ENOTSUPP);
+ }
+ 
++void __weak bpf_arch_text_synchronize(void)
++{
++}
++
+ int __weak bpf_arch_text_invalidate(void *dst, size_t len)
+ {
+ 	return -ENOTSUPP;
+diff --git a/kernel/bpf/dispatcher.c b/kernel/bpf/dispatcher.c
+index 79f0c222c583..a49c3d3a1bcd 100644
+--- a/kernel/bpf/dispatcher.c
++++ b/kernel/bpf/dispatcher.c
+@@ -121,6 +121,7 @@ static void bpf_dispatcher_update(struct bpf_dispatcher *d, int prev_num_progs)
+ 			return;
+ 		if (IS_ERR(bpf_arch_text_copy(new, tmp, PAGE_SIZE / 2)))
+ 			return;
++		bpf_arch_text_synchronize();
+ 	}
+ 
+ 	__BPF_DISPATCHER_UPDATE(d, new ?: (void *)&bpf_dispatcher_nop_func);
+-- 
+2.56.1
+

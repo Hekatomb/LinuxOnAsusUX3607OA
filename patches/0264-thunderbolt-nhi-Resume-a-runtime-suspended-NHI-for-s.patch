@@ -1,0 +1,43 @@
+From f2a008baa0beed9fea2709244b129b61f3b2adad Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Tue, 24 Nov 2026 21:01:39 +0100
+Subject: [PATCH 264/337] thunderbolt: nhi: Resume a runtime suspended NHI for
+ system suspend
+
+The PCI core resumes a runtime suspended device in pci_pm_suspend()
+before calling the driver's suspend callback, so nhi_suspend_noirq()
+always finds the NHI active. Platform devices get no such treatment, so
+these runtime suspended NHIs gets suspended a second time in the
+noirq phase and resumed in nhi_resume_noirq(). nhi_complete() then still
+sees it as runtime suspended and resumes it once more, which corrupts
+the control channel (RX checksum mismatches, config space timeouts).
+
+Resume the NHI at the beginning of nhi_suspend(), like the PCI core
+does as a workaround.
+
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+---
+ drivers/thunderbolt/nhi.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+index f97208f1488b..a8faed870cba 100644
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -1258,6 +1258,13 @@ static int nhi_suspend(struct device *dev)
+ {
+ 	struct tb *tb = dev_get_drvdata(dev);
+ 
++	/*
++	 * The noirq callbacks expect the NHI to be active. The PCI core
++	 * resumes a runtime suspended device before calling this, do the
++	 * same for the NHIs that are not PCI devices.
++	 */
++	pm_runtime_resume(dev);
++
+ 	return tb_domain_suspend(tb);
+ }
+ 
+-- 
+2.56.1
+

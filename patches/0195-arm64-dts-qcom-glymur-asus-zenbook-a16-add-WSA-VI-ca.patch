@@ -1,0 +1,70 @@
+From 4fe6a9d7ffedb03d3905d57ac5c8e7cbc2819b28 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 17 Sep 2026 17:14:20 +0200
+Subject: [PATCH 195/337] arm64: dts: qcom: glymur-asus-zenbook-a16: add WSA VI
+ capture
+
+(cherry picked from commit b78f87fa0a251115a5d637ce21a387c61ecaf2c4)
+---
+ .../qcom/glymur-asus-zenbook-a16-ux3607oa.dts | 24 ++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+index ee7e0934eca4..c42b56eb60df 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+@@ -315,7 +315,7 @@ wsa-dai-link {
+ 			link-name = "WSA Playback";
+ 
+ 			codec {
+-				sound-dai = <&left_woofer>, <&left_tweeter>,
++				sound-dai = <&left_woofer 0>, <&left_tweeter 0>,
+ 					    <&swr0 0>, <&lpass_wsamacro 0>,
+ 					    <&right_woofer>, <&right_tweeter>,
+ 					    <&swr3 0>, <&lpass_wsa2macro 0>;
+@@ -329,6 +329,24 @@ platform {
+ 				sound-dai = <&q6apm>;
+ 			};
+ 		};
++
++		wsa-vi-dai-link {
++			link-name = "WSA VI Capture";
++
++			codec {
++				sound-dai = <&left_woofer 1>, <&left_tweeter 1>,
++					    <&swr0 12>, <&lpass_wsamacro 2>;
++			};
++
++			cpu {
++				sound-dai = <&q6apmbedai WSA_CODEC_DMA_TX_0>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++
+ 	};
+ 
+ 	wlan-connector {
+@@ -990,7 +1008,7 @@ left_woofer: speaker@0,0 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 0>;
+ 		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "WooferLeft";
+ 		vdd-1p8-supply = <&vreg_l15b_e0>;
+ 		vdd-io-supply = <&vreg_l18b_e0>;
+@@ -1002,7 +1020,7 @@ left_tweeter: speaker@0,1 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 1>;
+ 		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "TweeterLeft";
+ 		vdd-1p8-supply = <&vreg_l15b_e0>;
+ 		vdd-io-supply = <&vreg_l18b_e0>;
+-- 
+2.56.1
+

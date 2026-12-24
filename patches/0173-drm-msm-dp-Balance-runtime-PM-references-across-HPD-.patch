@@ -1,0 +1,116 @@
+From cf0586960a2beee8e71b9efe4057f815259de17a Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 23 Oct 2026 17:15:26 +0200
+Subject: [PATCH 173/337] drm/msm/dp: Balance runtime PM references across HPD
+ and detect
+
+(cherry picked from commit 7b2764198bfbf6d4eae44fbbc89c2759871056e2)
+---
+ drivers/gpu/drm/msm/dp/dp_display.c | 32 +++++++++++++++++++++--------
+ 1 file changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index eeb03ae55d65..d131b33de297 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -415,7 +415,8 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
+ 
+ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+ {
+-	int ret;
++	int ret, phy_ret;
++	bool was_plugged;
+ 	struct platform_device *pdev = dp->msm_dp_display.pdev;
+ 
+ 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
+@@ -429,6 +430,7 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+ 	}
+ 
+ 	mutex_lock(&dp->plugged_lock);
++	was_plugged = dp->plugged;
+ 
+ 	if (dp->plugged) {
+ 		mutex_unlock(&dp->plugged_lock);
+@@ -438,12 +440,14 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+ 
+ 	msm_dp_aux_enable_xfers(dp->aux, true);
+ 
+-	ret = msm_dp_display_host_phy_init(dp);
+-	if (ret < 0) {
+-		msm_dp_aux_enable_xfers(dp->aux, false);
++	phy_ret = msm_dp_display_host_phy_init(dp);
++	if (phy_ret < 0) {
++		if (!was_plugged)
++			msm_dp_aux_enable_xfers(dp->aux, false);
++
+ 		mutex_unlock(&dp->plugged_lock);
+ 		pm_runtime_put_sync(&pdev->dev);
+-		return ret;
++		return phy_ret;
+ 	}
+ 
+ 	ret = msm_dp_display_process_hpd_high(dp);
+@@ -452,9 +456,19 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+ 			dp->msm_dp_display.connector_type,
+ 			dp->link->sink_count);
+ 
+-	dp->plugged = true;
++	if (!ret) {
++		dp->plugged = true;
++	} else if (!was_plugged) {
++		msm_dp_aux_enable_xfers(dp->aux, false);
++		if (phy_ret > 0)
++			msm_dp_display_host_phy_exit(dp);
++	}
++
+ 	mutex_unlock(&dp->plugged_lock);
+ 
++	if (was_plugged || ret)
++		pm_runtime_put_sync(&pdev->dev);
++
+ 	return ret;
+ };
+ 
+@@ -951,6 +965,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ 	struct drm_dp_desc desc;
+ 	bool phy_deinit;
+ 	bool put;
++	bool was_plugged;
+ 	int ret;
+ 
+ 	dp = to_dp_bridge(bridge)->msm_dp_display;
+@@ -964,6 +979,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ 	}
+ 
+ 	mutex_lock(&priv->plugged_lock);
++	was_plugged = priv->plugged;
+ 	put = false;
+ 
+ 	ret = msm_dp_display_host_phy_init(priv);
+@@ -986,14 +1002,12 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ 	ret = drm_dp_read_dpcd_caps(priv->aux, dpcd);
+ 	if (ret) {
+ 		DRM_DEBUG_DP("failed to read caps\n");
+-		priv->plugged = false;
+ 		goto end;
+ 	}
+ 
+ 	ret = drm_dp_read_desc(priv->aux, &desc, drm_dp_is_branch(dpcd));
+ 	if (ret) {
+ 		DRM_DEBUG_DP("failed to read desc\n");
+-		priv->plugged = false;
+ 		goto end;
+ 	}
+ 
+@@ -1025,7 +1039,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ unlock:
+ 	mutex_unlock(&priv->plugged_lock);
+ 
+-	if (put)
++	if (put || was_plugged)
+ 		pm_runtime_put_sync(&dp->pdev->dev);
+ 
+ 	return status;
+-- 
+2.56.1
+

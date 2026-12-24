@@ -1,0 +1,83 @@
+From f4f80404ec82b1cfc2bda2faa4e747324063a258 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Tue, 22 Sep 2026 17:16:26 +0200
+Subject: [PATCH 193/337] soundwire: bus: handle SDCA cascade for Qualcomm
+ 0217:0110
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+(cherry picked from commit 8c4bac2ec17715ff5c599122f0ec5fa879a3d898)
+---
+ drivers/soundwire/bus.c | 40 ++++++++++++++++++++++++++++------------
+ 1 file changed, 28 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/soundwire/bus.c b/drivers/soundwire/bus.c
+index aeaae5a57c89..b34efd98da5d 100644
+--- a/drivers/soundwire/bus.c
++++ b/drivers/soundwire/bus.c
+@@ -1693,14 +1693,16 @@ static int sdw_handle_slave_alerts(struct sdw_slave *slave)
+ 		goto io_err;
+ 	}
+ 
+-	if (slave->id.class_id) {
+-		ret = sdw_read_no_pm(slave, SDW_DP0_INT);
+-		if (ret < 0) {
+-			dev_err(&slave->dev,
+-				"SDW_DP0_INT read failed:%d\n", ret);
+-			goto io_err;
+-		}
+-		sdca_cascade = ret & SDW_DP0_SDCA_CASCADE;
++	if (slave->id.class_id ||
++    (slave->id.mfg_id == 0x0217 && slave->id.part_id == 0x0110)) {
++	ret = sdw_read_no_pm(slave, SDW_DP0_INT);
++	if (ret < 0) {
++		dev_err(&slave->dev,
++			"SDW_DP0_INT read failed:%d\n", ret);
++		goto io_err;
++	}
++
++	sdca_cascade = ret & SDW_DP0_SDCA_CASCADE;
+ 	}
+ 
+ 	do {
+@@ -1781,12 +1783,25 @@ static int sdw_handle_slave_alerts(struct sdw_slave *slave)
+ 
+ 		/* Update the Slave driver */
+ 		if (slave_notify) {
+-			if (slave->prop.use_domain_irq && slave->irq)
++			if (slave->prop.use_domain_irq && slave->irq) {
+ 				handle_nested_irq(slave->irq);
+ 
+-			mutex_lock(&slave->sdw_dev_lock);
++				if (sdca_cascade &&
++					slave->id.mfg_id == 0x0217 &&
++					slave->id.part_id == 0x0110) {
++					ret = sdw_write_no_pm(slave, SDW_DP0_INT,
++								SDW_DP0_SDCA_CASCADE);
++					if (ret < 0) {
++						dev_err(&slave->dev,
++							"failed to clear SDCA cascade: %d\n", ret);
++						goto io_err;
++					}
++				}
++			}
++
++		mutex_lock(&slave->sdw_dev_lock);
+ 
+-			if (slave->probed) {
++		if (slave->probed) {
+ 				struct device *dev = &slave->dev;
+ 				struct sdw_driver *drv = drv_to_sdw_driver(dev->driver);
+ 
+@@ -1833,7 +1848,8 @@ static int sdw_handle_slave_alerts(struct sdw_slave *slave)
+ 			goto io_err;
+ 		}
+ 
+-		if (slave->id.class_id) {
++		if (slave->id.class_id ||
++				(slave->id.mfg_id == 0x0217 && slave->id.part_id == 0x0110)) {
+ 			ret = sdw_read_no_pm(slave, SDW_DP0_INT);
+ 			if (ret < 0) {
+ 				dev_err(&slave->dev,
+-- 
+2.56.1
+

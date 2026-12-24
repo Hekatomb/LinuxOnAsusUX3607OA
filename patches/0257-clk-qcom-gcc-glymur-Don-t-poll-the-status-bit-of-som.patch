@@ -1,0 +1,75 @@
+From edd46d1d9ddf619f64ce5c6ae1a1950578e774a9 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Tue, 24 Nov 2026 21:01:34 +0100
+Subject: [PATCH 257/337] clk: qcom: gcc-glymur: Don't poll the status bit of
+ some USB4 clocks
+
+These clocks are PHY-sourced and their halt bits seem not to update
+reliably. Ignore it to prevent spurious warnings.
+
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+---
+ drivers/clk/qcom/gcc-glymur.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/clk/qcom/gcc-glymur.c b/drivers/clk/qcom/gcc-glymur.c
+index 25db1c84b356..8f928074f852 100644
+--- a/drivers/clk/qcom/gcc-glymur.c
++++ b/drivers/clk/qcom/gcc-glymur.c
+@@ -6861,7 +6861,7 @@ static struct clk_branch gcc_usb4_0_phy_pcie_pipe_clk = {
+ 
+ static struct clk_branch gcc_usb4_0_phy_rx0_clk = {
+ 	.halt_reg = 0x2b0c4,
+-	.halt_check = BRANCH_HALT,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x2b0c4,
+ 		.enable_mask = BIT(0),
+@@ -6879,7 +6879,7 @@ static struct clk_branch gcc_usb4_0_phy_rx0_clk = {
+ 
+ static struct clk_branch gcc_usb4_0_phy_rx1_clk = {
+ 	.halt_reg = 0x2b0d8,
+-	.halt_check = BRANCH_HALT,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x2b0d8,
+ 		.enable_mask = BIT(0),
+@@ -7096,7 +7096,7 @@ static struct clk_branch gcc_usb4_1_phy_pcie_pipe_clk = {
+ 
+ static struct clk_branch gcc_usb4_1_phy_rx0_clk = {
+ 	.halt_reg = 0x2d0e8,
+-	.halt_check = BRANCH_HALT,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x2d0e8,
+ 		.enable_mask = BIT(0),
+@@ -7114,7 +7114,7 @@ static struct clk_branch gcc_usb4_1_phy_rx0_clk = {
+ 
+ static struct clk_branch gcc_usb4_1_phy_rx1_clk = {
+ 	.halt_reg = 0x2d0fc,
+-	.halt_check = BRANCH_HALT,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x2d0fc,
+ 		.enable_mask = BIT(0),
+@@ -7331,7 +7331,7 @@ static struct clk_branch gcc_usb4_2_phy_pcie_pipe_clk = {
+ 
+ static struct clk_branch gcc_usb4_2_phy_rx0_clk = {
+ 	.halt_reg = 0xe00c8,
+-	.halt_check = BRANCH_HALT,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0xe00c8,
+ 		.enable_mask = BIT(0),
+@@ -7349,7 +7349,7 @@ static struct clk_branch gcc_usb4_2_phy_rx0_clk = {
+ 
+ static struct clk_branch gcc_usb4_2_phy_rx1_clk = {
+ 	.halt_reg = 0xe00dc,
+-	.halt_check = BRANCH_HALT,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0xe00dc,
+ 		.enable_mask = BIT(0),
+-- 
+2.56.1
+

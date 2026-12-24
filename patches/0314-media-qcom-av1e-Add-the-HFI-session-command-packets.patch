@@ -1,0 +1,375 @@
+From 12a89a2e403754fcf88bcc6ea84214a22c6470e6 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:16:06 +0530
+Subject: [PATCH 314/337] media: qcom: av1e: Add the HFI session command
+ packets
+
+An encode session is driven with a small set of HFI commands: OPEN and
+CLOSE create and destroy the firmware session, START and STOP run it,
+DRAIN flushes it, and BUFFER hands the firmware its internal buffers.
+The session is configured with HFI_PROP_* properties, all of which take
+a single u32 payload except the linear stride and scanline, which is
+64-bit packed.
+
+Add the command and property ids, the buffer types and struct
+av1e_hfi_buffer, and teach the packet builder about them. Add
+av1e_hfi_build_cmd_buffer() and av1e_hfi_build_multi_payload() with
+their av1e_hfi_send_*() wrappers.
+
+The session code that sends these packets is added later in the series.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ .../platform/qcom/av1e/av1e_hfi_command.c     |  36 +++++
+ .../platform/qcom/av1e/av1e_hfi_command.h     |   4 +
+ .../platform/qcom/av1e/av1e_hfi_defines.h     |  73 ++++++++++
+ .../platform/qcom/av1e/av1e_hfi_packet.c      | 128 ++++++++++++++++++
+ .../platform/qcom/av1e/av1e_hfi_packet.h      |   5 +
+ 5 files changed, 246 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_command.c b/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
+index 0bb23620dfc9..58a714b3dbaa 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
+@@ -70,6 +70,42 @@ int av1e_hfi_send_sys_init(struct av1e_core *core)
+ 	return 0;
+ }
+ 
++int av1e_hfi_send_multi_payload(struct av1e_core *core, u32 cmd_prop, const void *payload,
++				u32 sess_id)
++{
++	struct av1e_hfi_data *hfi = &core->hfi;
++	int ret;
++
++	lockdep_assert_held(&core->lock);
++
++	ret = av1e_hfi_build_multi_payload(hfi, hfi->cmd_scratch, AV1E_HFI_SCRATCH_SIZE,
++					   cmd_prop, payload, sess_id);
++	if (!ret)
++		ret = av1e_hfi_cmdq_write(core, hfi->cmd_scratch);
++	if (ret)
++		dev_err(core->dev, "send HFI 0x%08x failed %d\n", cmd_prop, ret);
++
++	return ret;
++}
++
++int av1e_hfi_send_cmd_buffer(struct av1e_core *core, u32 buf_type, bool secure, u32 buf_addr,
++			     u32 buf_size, u32 sess_id)
++{
++	struct av1e_hfi_data *hfi = &core->hfi;
++	int ret;
++
++	lockdep_assert_held(&core->lock);
++
++	ret = av1e_hfi_build_cmd_buffer(hfi, hfi->cmd_scratch, AV1E_HFI_SCRATCH_SIZE, buf_type,
++					secure, buf_addr, buf_size, sess_id);
++	if (!ret)
++		ret = av1e_hfi_cmdq_write(core, hfi->cmd_scratch);
++	if (ret)
++		dev_err(core->dev, "send HFI_CMD_BUFFER type %u failed %d\n", buf_type, ret);
++
++	return ret;
++}
++
+ int av1e_hfi_send_start_fence(struct av1e_core *core, u32 fence_id)
+ {
+ 	struct av1e_hfi_data *hfi = &core->hfi;
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_command.h b/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
+index 54604227ddbd..517da38dffab 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
+@@ -11,6 +11,10 @@
+ struct av1e_core;
+ 
+ int av1e_hfi_send_cmd_prop(struct av1e_core *core, u32 cmd_prop, u32 payload, u32 sess_id);
++int av1e_hfi_send_multi_payload(struct av1e_core *core, u32 cmd_prop, const void *payload,
++				u32 sess_id);
++int av1e_hfi_send_cmd_buffer(struct av1e_core *core, u32 buf_type, bool secure, u32 buf_addr,
++			     u32 buf_size, u32 sess_id);
+ int av1e_hfi_send_start_fence(struct av1e_core *core, u32 fence_id);
+ int av1e_hfi_send_close_fence(struct av1e_core *core, u32 fence_id, u32 sync_id, u32 sync_flags);
+ int av1e_hfi_send_sys_init(struct av1e_core *core);
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+index 1547a1a21e2b..b867145f94cb 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+@@ -14,6 +14,7 @@
+ #ifndef __AV1E_HFI_DEFINES_H__
+ #define __AV1E_HFI_DEFINES_H__
+ 
++#include <linux/bits.h>
+ #include <linux/types.h>
+ 
+ #define HFI_INTERFACE_MAJOR_VERSION			3
+@@ -61,6 +62,12 @@
+ 
+ #define HFI_CMD_BEGIN					0x01000000
+ #define HFI_CMD_INIT					0x01000001
++#define HFI_CMD_OPEN					0x01000003
++#define HFI_CMD_CLOSE					0x01000004
++#define HFI_CMD_START					0x01000005
++#define HFI_CMD_STOP					0x01000006
++#define HFI_CMD_DRAIN					0x01000007
++#define HFI_CMD_BUFFER					0x01000009
+ #define HFI_CMD_END					0x01ffffff
+ 
+ /* HFI_VIDEO_ARCH_* (HFI_CMD_INIT payload) */
+@@ -76,6 +83,57 @@
+ #define HFI_CODEC_DECODE_AV1				7
+ #define HFI_CODEC_ENCODE_AV1				8
+ 
++#define HFI_PROP_COLOR_FORMAT				0x03000101
++#define HFI_PROP_SECURE					0x03000102
++#define HFI_PROP_BITSTREAM_RESOLUTION			0x03000103
++#define HFI_BITSTREAM_RESOLUTION_WIDTH			GENMASK(31, 16)
++#define HFI_BITSTREAM_RESOLUTION_HEIGHT			GENMASK(15, 0)
++#define HFI_PROP_LINEAR_STRIDE_SCANLINE			0x03000104
++#define HFI_PROP_PROFILE				0x03000107
++#define HFI_AV1_PROFILE_MAIN				0
++#define HFI_AV1_PROFILE_HIGH				1
++#define HFI_AV1_PROFILE_PROF				2
++#define HFI_PROP_LEVEL					0x03000108
++#define HFI_AV1_LEVEL_2_0				0
++#define HFI_AV1_LEVEL_7_3				23
++#define HFI_AV1_LEVEL_MAX				31
++#define HFI_PROP_TIER					0x03000109
++#define HFI_AV1_TIER_MAIN				0
++#define HFI_AV1_TIER_HIGH				1
++#define HFI_PROP_FRAME_RATE				0x0300010c
++#define HFI_PROP_BUFFER_MAX_NUM_REFERENCE		0x03000126
++#define HFI_PROP_RATE_CONTROL				0x0300012a
++#define HFI_RC_VBR_CFR					0x00000000
++#define HFI_RC_CBR_CFR					0x00000001
++#define HFI_RC_CQ					0x00000002
++#define HFI_RC_OFF					0x00000003
++#define HFI_RC_CBR_VFR					0x00000004
++#define HFI_RC_LOSSLESS					0x00000005
++#define HFI_PROP_QP_PACKED				0x0300012e
++#define HFI_QP_PACKED_I					GENMASK(7, 0)
++#define HFI_QP_PACKED_P					GENMASK(15, 8)
++#define HFI_QP_PACKED_B					GENMASK(23, 16)
++#define HFI_QP_PACKED_ENABLE				GENMASK(27, 24)
++#define HFI_QP_PACKED_LAYERS				GENMASK(31, 28)
++#define HFI_PROP_MIN_QP_PACKED				0x0300012f
++#define HFI_PROP_MAX_QP_PACKED				0x03000130
++#define HFI_PROP_TOTAL_BITRATE				0x0300013b
++#define HFI_PROP_REQUEST_SYNC_FRAME			0x03000145
++#define HFI_SYNC_FRAME_REQUEST_WITHOUT_SEQ_HDR		0x00000001
++#define HFI_SYNC_FRAME_REQUEST_WITH_PREFIX_SEQ_HDR	0x00000002
++#define HFI_PROP_MAX_GOP_FRAMES				0x03000146
++#define HFI_PROP_MAX_B_FRAMES				0x03000147
++#define HFI_PROP_QUALITY_MODE				0x03000148
++#define HFI_MODE_MAX_QUALITY				0x1
++#define HFI_MODE_POWER_SAVE				0x2
++#define HFI_PROP_VBV_DELAY				0x03000176
++#define HFI_PROP_TOTAL_PEAK_BITRATE			0x0300017c
++#define HFI_PROP_AV1_MAX_LOOK_AHEAD_FRAMES		0x03000186
++#define HFI_PROP_PIXEL_ASPECT_RATIO			0x030001a0
++
++#define HFI_PROP_DX_ARCH_VERSION			0x06000001
++#define HFI_DX_ARCH_VERSION_DX11			1
++#define HFI_DX_ARCH_VERSION_DX12			2
+ #define HFI_PROP_INTERFACE_VERSION			0x06000002
+ #define HFI_PROP_CODEC_CAPS				0x06000003
+ #define HFI_PROP_CODEC_CAPS_RESP_PAYLOAD_SIZE		15
+@@ -108,6 +166,20 @@ struct av1e_hfi_packet {
+ 	u32 reserved[2];
+ };
+ 
++/* struct hfi_buffer */
++struct av1e_hfi_buffer {
++	u32 type;
++	u32 index;
++	u64 base_address;
++	u32 addr_offset;
++	u32 buffer_size;
++	u32 data_offset;
++	u32 data_size;
++	u64 timestamp;
++	u32 flags;
++	u32 reserved[5];
++};
++
+ /* HFI_CMD_START_ACTIVE_FENCE_PACKET */
+ struct av1e_hfi_cmd_start_active_fence {
+ 	u32 size;
+@@ -136,6 +208,7 @@ struct av1e_hfi_pkt {
+ 		u32 payload[16];
+ 		struct av1e_hfi_cmd_start_active_fence start_fence;
+ 		struct av1e_hfi_cmd_close_active_fence close_fence;
++		struct av1e_hfi_buffer buffer;
+ 	};
+ };
+ 
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+index 540c8ef16f90..fea5b9045808 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+@@ -15,6 +15,7 @@
+ 
+ #include "av1e_core.h"
+ #include "av1e_hfi_packet.h"
++#include "av1e_session.h"
+ 
+ #define AV1E_HFI_HEADER_SIZE		sizeof(struct av1e_hfi_header)
+ #define AV1E_HFI_PACKET_SIZE		sizeof(struct av1e_hfi_packet)
+@@ -74,6 +75,61 @@ int av1e_hfi_build_cmd_prop(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_
+ 		pkt->payload[0] = payload;
+ 		pkt_size += sizeof(u32);
+ 		break;
++	case HFI_CMD_OPEN:
++		payload_info = HFI_PAYLOAD_U32;
++		host_flags = HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED;
++		pkt->payload[0] = payload;
++		pkt_size += sizeof(u32);
++		break;
++	case HFI_CMD_CLOSE:
++		host_flags = HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED |
++			     HFI_HOST_FLAGS_NON_DISCARDABLE;
++		break;
++	case HFI_CMD_DRAIN:
++		host_flags = HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED;
++		break;
++	case HFI_CMD_START:
++	case HFI_CMD_STOP:
++		host_flags = HFI_HOST_FLAGS_RESPONSE_REQUIRED;
++		break;
++	case HFI_PROP_DX_ARCH_VERSION:
++	case HFI_PROP_PROFILE:
++	case HFI_PROP_LEVEL:
++	case HFI_PROP_TIER:
++	case HFI_PROP_RATE_CONTROL:
++	case HFI_PROP_COLOR_FORMAT:
++	case HFI_PROP_REQUEST_SYNC_FRAME:
++	case HFI_PROP_QUALITY_MODE:
++		payload_info = HFI_PAYLOAD_U32_ENUM;
++		pkt->payload[0] = payload;
++		pkt_size += sizeof(u32);
++		break;
++	case HFI_PROP_FRAME_RATE:
++		payload_info = HFI_PAYLOAD_Q16;
++		pkt->payload[0] = payload;
++		pkt_size += sizeof(u32);
++		break;
++	case HFI_PROP_BITSTREAM_RESOLUTION:
++	case HFI_PROP_QP_PACKED:
++	case HFI_PROP_MIN_QP_PACKED:
++	case HFI_PROP_MAX_QP_PACKED:
++	case HFI_PROP_PIXEL_ASPECT_RATIO:
++		payload_info = HFI_PAYLOAD_32_PACKED;
++		pkt->payload[0] = payload;
++		pkt_size += sizeof(u32);
++		break;
++	case HFI_PROP_BUFFER_MAX_NUM_REFERENCE:
++	case HFI_PROP_MAX_B_FRAMES:
++	case HFI_PROP_AV1_MAX_LOOK_AHEAD_FRAMES:
++	case HFI_PROP_MAX_GOP_FRAMES:
++	case HFI_PROP_TOTAL_BITRATE:
++	case HFI_PROP_TOTAL_PEAK_BITRATE:
++	case HFI_PROP_VBV_DELAY:
++	case HFI_PROP_SECURE:
++		payload_info = HFI_PAYLOAD_U32;
++		pkt->payload[0] = payload;
++		pkt_size += sizeof(u32);
++		break;
+ 	case HFI_PROP_CODEC_CAPS:
+ 		host_flags = HFI_HOST_FLAGS_RESPONSE_REQUIRED;
+ 		break;
+@@ -164,6 +220,78 @@ int av1e_hfi_build_close_fence(struct av1e_hfi_data *hfi, u8 *scratch, u32 scrat
+ 	return 0;
+ }
+ 
++int av1e_hfi_build_cmd_buffer(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
++			      u32 buf_type, bool secure, u32 buf_addr, u32 buf_size,
++			      u32 sess_id)
++{
++	struct av1e_hfi_pkt *pkt = (struct av1e_hfi_pkt *)scratch;
++	u32 pkt_size = AV1E_HFI_HEADER_SIZE + AV1E_HFI_PACKET_SIZE +
++		       sizeof(struct av1e_hfi_buffer);
++	u32 host_flags;
++	int ret;
++
++	if (!scratch || !buf_addr || !buf_size || scratch_size < pkt_size)
++		return -EINVAL;
++
++	ret = av1e_hfi_build_pkt_header(&pkt->header, pkt_size, sess_id, &hfi->curr_header_id, 1);
++	if (ret)
++		return ret;
++
++	host_flags = secure ? HFI_HOST_FLAGS_CB_SECURE_NON_PIXEL : HFI_HOST_FLAGS_NONE;
++	ret = av1e_hfi_build_pkt_packet(&pkt->packet, pkt_size - AV1E_HFI_HEADER_SIZE,
++					HFI_CMD_BUFFER, host_flags, HFI_PAYLOAD_STRUCTURE,
++					&hfi->curr_packet_id);
++	if (ret)
++		return ret;
++
++	memset(&pkt->buffer, 0, sizeof(pkt->buffer));
++	pkt->buffer.type = buf_type;
++	pkt->buffer.base_address = buf_addr;
++	pkt->buffer.buffer_size = buf_size;
++	pkt->buffer.data_size = buf_size;
++
++	return 0;
++}
++
++/*
++ * Build a packet with a multi-word payload. @payload depends on @cmd_prop:
++ *
++ *   HFI_PROP_LINEAR_STRIDE_SCANLINE	struct av1e_res_reqs
++ */
++int av1e_hfi_build_multi_payload(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
++				 u32 cmd_prop, const void *payload, u32 sess_id)
++{
++	struct av1e_hfi_pkt *pkt = (struct av1e_hfi_pkt *)scratch;
++	u32 pkt_size = AV1E_HFI_HEADER_SIZE + AV1E_HFI_PACKET_SIZE;
++	u32 host_flags = HFI_HOST_FLAGS_NONE;
++	const struct av1e_res_reqs *res_req;
++	u32 payload_info;
++	int ret;
++
++	if (!scratch || !payload || scratch_size < sizeof(*pkt))
++		return -EINVAL;
++
++	switch (cmd_prop) {
++	case HFI_PROP_LINEAR_STRIDE_SCANLINE:
++		res_req = payload;
++		pkt_size += 2 * sizeof(u32);
++		payload_info = HFI_PAYLOAD_64_PACKED;
++		pkt->payload[0] = (res_req->stride[1] << 16) | res_req->height[1];
++		pkt->payload[1] = (res_req->stride[3] << 16) | res_req->height[3];
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	ret = av1e_hfi_build_pkt_header(&pkt->header, pkt_size, sess_id, &hfi->curr_header_id, 1);
++	if (ret)
++		return ret;
++
++	return av1e_hfi_build_pkt_packet(&pkt->packet, pkt_size - AV1E_HFI_HEADER_SIZE,
++					 cmd_prop, host_flags, payload_info,
++					 &hfi->curr_packet_id);
++}
++
+ /*
+  * Checks shared by the SysInit responses: no session, at least min_size and
+  * at most the bytes read from the MsgQ, then the firmware flags, which are
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.h b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.h
+index f835e9f097ad..8b11db0980b2 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.h
+@@ -20,6 +20,11 @@ int av1e_hfi_build_start_fence(struct av1e_hfi_data *hfi, u8 *scratch, u32 scrat
+ 			       u32 fence_id);
+ int av1e_hfi_build_close_fence(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
+ 			       u32 fence_id, u32 sync_id, u32 sync_flags);
++int av1e_hfi_build_cmd_buffer(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
++			      u32 buf_type, bool secure, u32 buf_addr, u32 buf_size,
++			      u32 sess_id);
++int av1e_hfi_build_multi_payload(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
++				 u32 cmd_prop, const void *payload, u32 sess_id);
+ int av1e_hfi_process_cmd_init_resp(struct av1e_core *core, struct av1e_hfi_pkt *pkt,
+ 				   u32 read_len);
+ int av1e_hfi_process_prop_intf_ver_resp(struct av1e_core *core, struct av1e_hfi_pkt *pkt,
+-- 
+2.56.1
+

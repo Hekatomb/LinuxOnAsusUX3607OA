@@ -1,0 +1,121 @@
+From 09720d271606a695bf4f4216b6e5b278a55ad30a Mon Sep 17 00:00:00 2001
+From: Loic Poulain <loic.poulain@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 14:56:12 +0100
+Subject: [PATCH 159/337] Bluetooth: hci_qca: Support QCA2066 on M.2 connector
+ via pwrseq
+
+For QCA2066 (and other QCA chips) on M.2 connectors, the UART enable is
+controlled by the W_DISABLE2# signal managed by the pcie-m2 power sequencer
+rather than a dedicated BT enable GPIO.
+
+When the serdev controller has an OF graph (indicating it is connected to
+an M.2 connector), acquire the 'uart' pwrseq target from the connector's
+power sequencer and use it to control BT power instead of the bt-enable
+GPIO. This is factored out into qca_serdev_get_m2_pwrseq().
+
+The lookup is done before the SoC type switch, so that a module behind an
+M.2 connector is handled identically whatever its SoC type: once a pwrseq
+has been acquired, the per-SoC enable GPIO, regulator and susclk
+acquisition is skipped entirely since none of it describes such a module.
+For the same reason qca_power_on() brings those devices up through
+qca_regulator_init(), which enables the power with the UART closed and
+reopens the port afterwards, as the module requires.
+
+Reviewed-by: Manivannan Sadhasivam <mani@kernel.org>
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Reviewed-by: Bartosz Golaszewski <bartosz.golaszewski@oss.qualcomm.com>
+Signed-off-by: Loic Poulain <loic.poulain@oss.qualcomm.com>
+Signed-off-by: Luiz Augusto von Dentz <luiz.von.dentz@intel.com>
+(cherry picked from commit 870a3033d4adc42e43896b43ea61d59c7ddc0142)
+---
+ drivers/bluetooth/hci_qca.c | 32 +++++++++++++++++++++++---------
+ 1 file changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index bcef17f9a2d4..208524f3288f 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -1890,6 +1890,13 @@ static int qca_power_on(struct hci_dev *hdev)
+ 	if (!hu->serdev)
+ 		return 0;
+ 
++	qcadev = serdev_device_get_drvdata(hu->serdev);
++
++	if (qcadev->bt_power.pwrseq) {
++		ret = qca_regulator_init(hu);
++		goto done;
++	}
++
+ 	switch (soc_type) {
+ 	case QCA_QCA6390:
+ 	case QCA_WCN3950:
+@@ -1906,7 +1913,6 @@ static int qca_power_on(struct hci_dev *hdev)
+ 		break;
+ 
+ 	default:
+-		qcadev = serdev_device_get_drvdata(hu->serdev);
+ 		if (qcadev->bt_en) {
+ 			gpiod_set_value_cansleep(qcadev->bt_en, 1);
+ 			/* Controller needs time to bootup. */
+@@ -1914,6 +1920,7 @@ static int qca_power_on(struct hci_dev *hdev)
+ 		}
+ 	}
+ 
++done:
+ 	clear_bit(QCA_BT_OFF, &qca->flags);
+ 	return ret;
+ }
+@@ -2495,6 +2502,9 @@ static int qca_serdev_get_m2_pwrseq(struct qca_serdev *qcadev)
+ 	struct serdev_device *serdev = qcadev->serdev_hu.serdev;
+ 	struct pwrseq_desc *pwrseq;
+ 
++	if (!qca_serdev_is_m2(serdev))
++		return 0;
++
+ 	/* The pwrseq is looked up on the serdev controller (which holds the
+ 	 * OF graph to the M.2 connector), but its lifetime must follow this
+ 	 * serdev consumer device, not the controller. So acquire it with the
+@@ -2540,6 +2550,17 @@ static int qca_serdev_probe(struct serdev_device *serdev)
+ 	else
+ 		qcadev->btsoc_type = QCA_ROME;
+ 
++	err = qca_serdev_get_m2_pwrseq(qcadev);
++	if (err)
++		return err;
++
++	/*
++	 * A module behind a connector is powered entirely by the
++	 * connector's power sequencer.
++	 */
++	if (qcadev->bt_power.pwrseq)
++		goto power_ctrl_done;
++
+ 	switch (qcadev->btsoc_type) {
+ 	case QCA_WCN3950:
+ 	case QCA_WCN3988:
+@@ -2551,14 +2572,6 @@ static int qca_serdev_probe(struct serdev_device *serdev)
+ 	case QCA_WCN6855:
+ 	case QCA_WCN7850:
+ 	case QCA_QCC2072:
+-		if (qca_serdev_is_m2(serdev)) {
+-			err = qca_serdev_get_m2_pwrseq(qcadev);
+-			if (err)
+-				return err;
+-
+-			break;
+-		}
+-
+ 		if (!device_property_present(&serdev->dev, "enable-gpios")) {
+ 			/*
+ 			 * Backward compatibility with old DT sources. If the
+@@ -2654,6 +2667,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
+ 		}
+ 	}
+ 
++power_ctrl_done:
+ 	if (qcadev->bt_power.pwrseq) {
+ 		bt_en_available = pwrseq_is_controllable(qcadev->bt_power.pwrseq);
+ 		if (!bt_en_available) {
+-- 
+2.56.1
+

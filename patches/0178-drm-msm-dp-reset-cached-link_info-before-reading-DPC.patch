@@ -1,0 +1,39 @@
+From 163c05e16b9c2f27c717529714984e6fbd34a283 Mon Sep 17 00:00:00 2001
+From: Gianfranco Mariotti <gianfranco.mariotti94@gmail.com>
+Date: Thu, 3 Dec 2026 00:46:31 +0100
+Subject: [PATCH 178/337] drm/msm/dp: reset cached link_info before reading
+ DPCD capabilities
+
+Commit ed100aa239be ("drm/msm/dp: Enable support for eDP v1.4+ link
+rates table") guarded the drm_dp_max_link_rate() fallback in
+msm_dp_panel_read_dpcd() behind if (!link_info->rate) so eDP v1.4+
+SUPPORTED_LINK_RATES entries take precedence when present.
+
+However, link_info is not cleared across hotplug cycles. Once a monitor
+has been connected and link_info->rate is non-zero, unplugging it and
+connecting a different DisplayPort sink skips the fallback and reuses
+stale rate, use_rate_set, and capability flags from the previous sink.
+
+Zero out link_info before parsing DPCD capabilities.
+
+Fixes: ed100aa239be ("drm/msm/dp: Enable support for eDP v1.4+ link rates table")
+Signed-off-by: Gianfranco Mariotti <gianfranco.mariotti94@gmail.com>
+---
+ drivers/gpu/drm/msm/dp/dp_panel.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+index 7f89532a331a..b1feebd788e5 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -195,6 +195,7 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
+ 
+ 	msm_dp_panel->vsc_sdp_supported = drm_dp_vsc_sdp_supported(panel->aux, dpcd);
+ 	link_info = &msm_dp_panel->link_info;
++	memset(link_info, 0, sizeof(*link_info));
+ 	link_info->revision = dpcd[DP_DPCD_REV];
+ 	major = (link_info->revision >> 4) & 0x0f;
+ 	minor = link_info->revision & 0x0f;
+-- 
+2.56.1
+

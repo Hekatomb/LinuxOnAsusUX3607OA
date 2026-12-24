@@ -1,0 +1,52 @@
+From 24a875552430382fba9895a61488337e8d91f292 Mon Sep 17 00:00:00 2001
+From: Yong Zhang <zy349931@163.com>
+Date: Mon, 14 Dec 2026 01:16:58 +0800
+Subject: [PATCH 031/337] clk: don't power up unprepared parents in
+ clk_disable_unused
+
+clk_disable_unused_subtree() enables the parent of every clock with
+CLK_OPS_PARENT_ENABLE before checking whether the clock is unused.  If the
+parent is a PHY PLL that has not been initialised yet, the prepare fails
+and the matching disable then warns:
+
+  dsi0_phy_pll_out_dsiclk already disabled
+
+Skip the clock when its parent has not been prepared by anything: an
+unused clock cannot rely on that parent, and forcing it up during boot
+cleanup can fail.
+
+This change was developed with AI assistance: the analysis, initial patch
+text and the device testing were done with an AI coding assistant, and the
+submitter reviewed the result and takes responsibility for it.
+
+Signed-off-by: Yong Zhang <zy349931@163.com>
+---
+ drivers/clk/clk.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index 4d2cc86bfbeb..a380686230a2 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -1548,8 +1548,17 @@ static void __init clk_disable_unused_subtree(struct clk_core *core)
+ 	hlist_for_each_entry(child, &core->children, child_node)
+ 		clk_disable_unused_subtree(child);
+ 
+-	if (core->flags & CLK_OPS_PARENT_ENABLE)
++	if (core->flags & CLK_OPS_PARENT_ENABLE) {
++		/*
++		 * Do not power up a parent that nothing has prepared yet just
++		 * to look at an unused clock.  This can hit a PHY PLL that is
++		 * not initialised yet, and the clock is off anyway.
++		 */
++		if (!core->parent || !core->parent->prepare_count)
++			return;
++
+ 		clk_core_prepare_enable(core->parent);
++	}
+ 
+ 	flags = clk_enable_lock();
+ 
+-- 
+2.56.1
+

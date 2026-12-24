@@ -1,0 +1,57 @@
+From e77a101ad1059d0ed37c269ff847b6ccd8f4995d Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Sat, 19 Dec 2026 01:15:03 +0100
+Subject: [PATCH 007/337] Revert "irqchip/gic-v3: Make NMI EOI safe against
+ concurrent affinity updates"
+
+This reverts commit 2e4a6602bb7c3c28c7ad7c18e98795455702a80c.
+---
+ drivers/irqchip/irq-gic-v3.c | 22 ++++++++--------------
+ 1 file changed, 8 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/irqchip/irq-gic-v3.c b/drivers/irqchip/irq-gic-v3.c
+index c0ef2598bcac..bc0224f4daf4 100644
+--- a/drivers/irqchip/irq-gic-v3.c
++++ b/drivers/irqchip/irq-gic-v3.c
+@@ -660,17 +660,13 @@ static bool gic_arm64_erratum_2941627_needed(struct irq_data *d)
+ 	range = get_intid_range(d);
+ 
+ 	/*
+-	 * The workaround is needed if the IRQ is an SPI and the target CPU is
+-	 * different from the one we are executing on. Because handle_fasteoi_nmi()
+-	 * invokes EOI without desc->lock, a migratable (non-per-CPU) SPI NMI can
+-	 * race with gic_set_affinity(); always apply the workaround in that case
+-	 * to avoid reading effective_affinity locklessly (IRQD_PER_CPU is
+-	 * immutable while active).
++	 * The workaround is needed if the IRQ is an SPI and
++	 * the target cpu is different from the one we are
++	 * executing on.
+ 	 */
+ 	return (range == SPI_RANGE || range == ESPI_RANGE) &&
+-		((in_nmi() && !data_race(irqd_is_per_cpu(d))) ||
+-		 !cpumask_test_cpu(raw_smp_processor_id(),
+-				   irq_data_get_effective_affinity_mask(d)));
++		!cpumask_test_cpu(raw_smp_processor_id(),
++				  irq_data_get_effective_affinity_mask(d));
+ }
+ 
+ static void gic_eoi_irq(struct irq_data *d)
+@@ -692,12 +688,10 @@ static void gic_eoi_irq(struct irq_data *d)
+ static void gic_eoimode1_eoi_irq(struct irq_data *d)
+ {
+ 	/*
+-	 * No need to deactivate an LPI, or an interrupt that is getting
+-	 * forwarded to a vcpu. Use data_race() because handle_fasteoi_nmi()
+-	 * runs EOI without desc->lock while sibling state bits may update
+-	 * concurrently (e.g. during affinity migration).
++	 * No need to deactivate an LPI, or an interrupt that
++	 * is getting forwarded to a vcpu.
+ 	 */
+-	if (irqd_to_hwirq(d) >= 8192 || data_race(irqd_is_forwarded_to_vcpu(d)))
++	if (irqd_to_hwirq(d) >= 8192 || irqd_is_forwarded_to_vcpu(d))
+ 		return;
+ 
+ 	if (!gic_arm64_erratum_2941627_needed(d))
+-- 
+2.56.1
+

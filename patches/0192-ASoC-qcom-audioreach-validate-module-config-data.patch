@@ -1,0 +1,37 @@
+From fcdc403c03ab5410c024da4fc9f66c0662ced48d Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Tue, 22 Sep 2026 16:35:45 +0200
+Subject: [PATCH 192/337] ASoC: qcom: audioreach: validate module config data
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+(cherry picked from commit 5d18526c978122b4ee19f39a79ba16482a37c098)
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 8f1789fa0680..55b68e0d1348 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -839,10 +839,16 @@ static int audioreach_set_module_config(struct q6apm_graph *graph,
+ 					const struct audioreach_module *module,
+ 					const struct audioreach_module_config *cfg)
+ {
+-	int size = le32_to_cpu(module->data->size);
++	int size;
++	struct gpr_pkt *pkt __free(kfree);
+ 	void *p;
+ 
+-	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
++	if (!module->data)
++		return -EINVAL;
++
++	size = le32_to_cpu(module->data->size);
++
++	pkt = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
+ 	if (IS_ERR(pkt))
+ 		return PTR_ERR(pkt);
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,96 @@
+From 682116318cab8e665678f4dd448745b1217665ef Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Sat, 5 Dec 2026 02:05:09 +0100
+Subject: [PATCH 232/337] ASoC: qcom: q6dsp-lpass-clocks: Recreate consumer
+ links after DSP restart
+
+---
+ sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c | 59 ++++++++++++++++++++++-
+ 1 file changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+index c3628f90fdb2..af755e644de9 100644
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+@@ -8,6 +8,7 @@
+ #include <linux/device.h>
+ #include <linux/platform_device.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/slab.h>
+ #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+ #include "q6dsp-lpass-clocks.h"
+@@ -126,6 +127,55 @@ static struct clk_hw *q6dsp_of_clk_hw_get(struct of_phandle_args *clkspec,
+ 	return ERR_PTR(-ENOENT);
+ }
+ 
++/*
++ * Recreate provider-owned clock links after an audio DSP restart. fw_devlink
++ * creates these links only for the provider instance seen during boot.
++ */
++static void q6dsp_link_consumers(struct platform_device *pdev)
++{
++	struct device_node *prov_np = pdev->dev.of_node;
++	struct device_node *cnp = NULL;
++
++	for_each_node_with_property(cnp, "clocks") {
++		struct device_link *link;
++		struct of_phandle_args args;
++		struct platform_device *cdev;
++		bool refs_this = false;
++		int i, n;
++
++		/* A disabled node is never populated as a device; skip it. */
++		if (!of_device_is_available(cnp))
++			continue;
++
++		n = of_count_phandle_with_args(cnp, "clocks", "#clock-cells");
++		for (i = 0; i < n; i++) {
++			if (of_parse_phandle_with_args(cnp, "clocks",
++						       "#clock-cells", i, &args))
++				continue;
++			if (args.np == prov_np)
++				refs_this = true;
++			of_node_put(args.np);
++			if (refs_this)
++				break;
++		}
++		if (!refs_this)
++			continue;
++
++		cdev = of_find_device_by_node(cnp);
++		if (!cdev)
++			continue;
++
++		/* Persistent managed link; probe ordering only, not runtime PM. */
++		link = device_link_add(&cdev->dev, &pdev->dev,
++				       DL_FLAG_AUTOPROBE_CONSUMER);
++		if (!link)
++			dev_warn(&pdev->dev, "failed to link clock consumer %s\n",
++				 dev_name(&cdev->dev));
++
++		put_device(&cdev->dev);	/* of_find_device_by_node() ref */
++	}
++}
++
+ int q6dsp_clock_dev_probe(struct platform_device *pdev)
+ {
+ 	struct q6dsp_cc *cc;
+@@ -180,6 +230,13 @@ int q6dsp_clock_dev_probe(struct platform_device *pdev)
+ 			return ret;
+ 	}
+ 
+-	return devm_of_clk_add_hw_provider(dev, q6dsp_of_clk_hw_get, cc);
++	ret = devm_of_clk_add_hw_provider(dev, q6dsp_of_clk_hw_get, cc);
++	if (ret)
++		return ret;
++
++	/* Recreate links while they are still dormant for autoprobe. */
++	q6dsp_link_consumers(pdev);
++
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(q6dsp_clock_dev_probe);
+-- 
+2.56.1
+

@@ -1,0 +1,26 @@
+From 6039943792ce7a9a795a34b8953082e8a21e8363 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 30 Nov 2026 13:43:39 +0100
+Subject: [PATCH 176/337] drm/msm/a8xx: Testing - Lower DDR performance mode
+ threshold on Adreno X2-85
+
+---
+ drivers/gpu/drm/msm/adreno/a8xx_catalog.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a8xx_catalog.c b/drivers/gpu/drm/msm/adreno/a8xx_catalog.c
+index eb805168e2d6..be10522d7c74 100644
+--- a/drivers/gpu/drm/msm/adreno/a8xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a8xx_catalog.c
+@@ -1607,7 +1607,7 @@ static const struct adreno_info a8xx_gpus[] = {
+ 					.name = "ACV",
+ 					.fixed = true,
+ 					.perfmode = BIT(2),
+-					.perfmode_bw = 16500000,
++					.perfmode_bw = 10944000,
+ 				},
+ 				{ /* sentinel */ },
+ 			},
+-- 
+2.56.1
+

@@ -1,0 +1,60 @@
+From 4b35ed038f3024ba4c0ec954c5abf68b0d895247 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 24 Dec 2026 00:37:24 +0100
+Subject: [PATCH 147/337] arm64: dts: qcom: glymur-asus-zenbook-a16: Connect
+ PMIC thermal alarms to die temperature ADC channels
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ .../qcom/glymur-asus-zenbook-a16-ux3607oa.dts | 24 ++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+index 251be6df8245..ee7e0934eca4 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+@@ -864,11 +864,31 @@ nvme_reg_en: nvme-reg-en-state {
+ 	};
+ };
+ 
++&pmcx0102_c_e0_temp_alarm {
++	io-channels = <&pmk8850_vadc 0x203>;
++	io-channel-names = "thermal";
++};
++
++&pmcx0102_c_e1_temp_alarm {
++	io-channels = <&pmk8850_vadc 0x2203>;
++	io-channel-names = "thermal";
++};
++
++&pmcx0102_d_e0_temp_alarm {
++	io-channels = <&pmk8850_vadc 0x303>;
++	io-channel-names = "thermal";
++};
++
++&pmcx0102_d_e1_temp_alarm {
++	io-channels = <&pmk8850_vadc 0x2303>;
++	io-channel-names = "thermal";
++};
++
+ &pmk8850_rtc {
+ 	qcom,no-alarm;
+ };
+ 
+-/* A16 ADC test. Leave all alarm thresholds and thermal consumers unchanged. */
++/* PMIC die temperature ADC channels */
+ &spmi_bus0 {
+ 	pmic@0 {
+ 		pmk8850_vadc: adc@9000 {
+@@ -955,6 +975,8 @@ pmcx0102_e_e0_temp_alarm: temp-alarm@a00 {
+ 			compatible = "qcom,spmi-temp-alarm";
+ 			reg = <0xa00>;
+ 			interrupts = <0x4 0xa 0x0 IRQ_TYPE_EDGE_BOTH>;
++			io-channels = <&pmk8850_vadc 0x403>;
++			io-channel-names = "thermal";
+ 			#thermal-sensor-cells = <0>;
+ 		};
+ 	};
+-- 
+2.56.1
+

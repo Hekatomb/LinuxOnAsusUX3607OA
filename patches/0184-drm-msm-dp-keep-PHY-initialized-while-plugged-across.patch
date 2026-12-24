@@ -1,0 +1,144 @@
+From 6e5fe2b3364f55ed1be2df23f34031f34ee6eb13 Mon Sep 17 00:00:00 2001
+From: Gianfranco Mariotti <gianfranco.mariotti94@gmail.com>
+Date: Thu, 3 Dec 2026 00:46:37 +0100
+Subject: [PATCH 184/337] drm/msm/dp: keep PHY initialized while plugged across
+ link unprepare
+
+When a DisplayPort output is disabled while a sink remains physically
+plugged in (e.g. DPMS off or connector force-off),
+msm_dp_display_unprepare() calls msm_dp_display_host_phy_exit() whenever
+sink_count != 0, leaving the PHY uninitialized while dp->plugged and AUX
+transfers remain enabled. Subsequent AUX transactions (from IRQ_HPD or
+connector re-detection) then stall and time out with -ETIMEDOUT. For the
+sink_count == 0 case, msm_dp_ctrl_reinit_phy() bypassed
+msm_dp_ctrl_phy_reset(), triggering spurious DP_INTR_PLL_UNLOCKED AUX
+interrupts.
+
+In addition, if msm_dp_display_prepare_link() fails before bringing up
+the main link (or if msm_dp_display_enable() fails after link bring-up),
+power_on does not reflect whether link clocks and PHY power are active:
+unplugging before unprepare could call phy_exit() while the PHY is still
+powered on, while msm_dp_display_unprepare() unconditionally called
+msm_dp_ctrl_off_link() even when the link was never prepared.
+
+Track link preparation explicitly via dp->prepared under
+dp->plugged_lock:
+- Set dp->prepared in msm_dp_display_prepare_link() once link training
+  and stream preparation succeed, unwinding runtime PM (and link power if
+  enabled) on failure.
+- Skip msm_dp_display_unprepare() when !dp->prepared; otherwise tear down
+  the link, replace the sink_count split and now-unused
+  msm_dp_ctrl_reinit_phy() with msm_dp_display_host_phy_exit() followed
+  by msm_dp_display_host_phy_init() whenever dp->plugged is true, and
+  drop prepare's runtime PM reference.
+- Exit the PHY in msm_dp_hpd_unplug_handle() only when !dp->prepared, and
+  balance PHY exit/init across system sleep in
+  msm_dp_pm_runtime_suspend()/resume().
+
+Fixes: 3ea2d1c3d154 ("drm/msm/dp: turn link_ready into plugged")
+Fixes: 1bda647ce61b ("drm/msm/dp: move link-level teardown from display_disable to display_unprepare")
+Signed-off-by: Gianfranco Mariotti <gianfranco.mariotti94@gmail.com>
+---
+ drivers/gpu/drm/msm/dp/dp_ctrl.c    | 13 -------------
+ drivers/gpu/drm/msm/dp/dp_ctrl.h    |  1 -
+ drivers/gpu/drm/msm/dp/dp_display.c | 19 +++++++++++--------
+ 3 files changed, 11 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index f60d28ab800c..77c64139eaea 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -2732,19 +2732,6 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
+ 	return ret;
+ }
+ 
+-void msm_dp_ctrl_reinit_phy(struct msm_dp_ctrl *msm_dp_ctrl)
+-{
+-	struct msm_dp_ctrl_private *ctrl;
+-	struct phy *phy;
+-
+-	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+-	phy = ctrl->phy;
+-
+-	/* aux channel down, reinit phy */
+-	phy_exit(phy);
+-	phy_init(phy);
+-}
+-
+ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			  struct msm_dp_panel *panel)
+ {
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.h b/drivers/gpu/drm/msm/dp/dp_ctrl.h
+index 8e8584ff6013..97cc52cda67d 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.h
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.h
+@@ -56,7 +56,6 @@ void msm_dp_ctrl_core_clk_disable(struct msm_dp_ctrl *msm_dp_ctrl);
+ void msm_dp_ctrl_enable_irq(struct msm_dp_ctrl *msm_dp_ctrl);
+ void msm_dp_ctrl_disable_irq(struct msm_dp_ctrl *msm_dp_ctrl);
+ 
+-void msm_dp_ctrl_reinit_phy(struct msm_dp_ctrl *msm_dp_ctrl);
+ bool msm_dp_ctrl_stream_clks_on(struct msm_dp_ctrl *dp_ctrl,
+ 				enum msm_dp_stream_id stream_id);
+ #endif /* _DP_CTRL_H_ */
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 172f3a3829ce..92d7f585cce7 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -534,8 +534,7 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
+ 	if (!dp->msm_dp_display.is_edp)
+ 		drm_edid_connector_update(dp->msm_dp_display.connector, NULL);
+ 
+-	/* triggered by irq_hdp with sink_count = 0 */
+-	if (!dp->prepared && !dp->link->sink_count)
++	if (!dp->prepared)
+ 		msm_dp_display_host_phy_exit(dp);
+ 
+ 	dp->link->has_sink_count = false;
+@@ -699,8 +698,7 @@ static void msm_dp_display_teardown_link_locked(struct msm_dp_display_private *d
+ 
+ 	lockdep_assert_held(&dp->plugged_lock);
+ 
+-	keep_aux = !dp->msm_dp_display.is_edp && dp->plugged &&
+-		   msm_dp_aux_is_link_connected(dp->aux);
++	keep_aux = dp->plugged;
+ 
+ 	if (keep_aux && !dp->link->sink_count && dp->phy_initialized)
+ 		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, true);
+@@ -1417,10 +1415,11 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
+ 
+ 	disable_irq(dp->irq);
+ 
++	msm_dp_display_host_phy_exit(dp);
+ 	if (dp->msm_dp_display.is_edp) {
+-		msm_dp_display_host_phy_exit(dp);
+ 		msm_dp_aux_hpd_disable(dp->aux);
+ 	}
++
+ 	msm_dp_display_host_deinit(dp);
+ 
+ 	return 0;
+@@ -1437,14 +1436,18 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
+ 	 *
+ 	 * for DP, only host controller is enabled here.
+ 	 * HPD block is enabled at msm_dp_bridge_hpd_enable()
+-	 * PHY will be enabled at plugin handler later
++	 * PHY will be enabled at plugin handler later, or restored here
++	 * across system suspend if a sink is already plugged in.
+ 	 */
+ 	msm_dp_display_host_init(dp);
+-	if (dp->msm_dp_display.is_edp) {
++	if (dp->msm_dp_display.is_edp)
+ 		msm_dp_aux_hpd_enable(dp->aux);
++
++	if (dp->msm_dp_display.is_edp || dp->plugged) {
+ 		ret = msm_dp_display_host_phy_init(dp);
+ 		if (ret < 0) {
+-			msm_dp_aux_hpd_disable(dp->aux);
++			if (dp->msm_dp_display.is_edp)
++				msm_dp_aux_hpd_disable(dp->aux);
+ 			msm_dp_display_host_deinit(dp);
+ 			return ret;
+ 		}
+-- 
+2.56.1
+

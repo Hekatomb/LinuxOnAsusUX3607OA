@@ -1,0 +1,29 @@
+From 2b87c044170a7ad8050bdda93a9e511b6b54abc1 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Tue, 22 Sep 2026 16:45:43 +0200
+Subject: [PATCH 227/337] ASoC: qcom: audioreach: fix SP_VI channel map
+ parameter size
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+(cherry picked from commit 11470e6ebf728b1c36d60220381d0779f9119749)
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 492e8b0965c9..6695aa384b3c 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -2036,7 +2036,8 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	param_data->module_instance_id = module->instance_id;
+ 	param_data->error_code = 0;
+ 	param_data->param_id = PARAM_ID_SP_VI_CHANNEL_MAP_CFG;
+-	param_data->param_size = cm_sz - APM_MODULE_PARAM_DATA_SIZE;
++	param_data->param_size = sizeof(cm_cfg->cfg) +
++		(num_channels * 2) * sizeof(uint32_t);
+ 
+ 	cm_cfg->cfg.num_channels = num_speakers * 2;
+ 	/* Number the V/I pairs consecutively, the capture has no gaps */
+-- 
+2.56.1
+

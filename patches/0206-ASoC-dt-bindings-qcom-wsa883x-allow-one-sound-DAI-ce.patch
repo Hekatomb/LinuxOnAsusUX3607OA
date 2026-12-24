@@ -1,0 +1,36 @@
+From 32092617538ceae68a52c82c46d27e3e9049a753 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Wed, 16 Dec 2026 08:03:04 +0000
+Subject: [PATCH 206/337] ASoC: dt-bindings: qcom,wsa883x: allow one sound DAI
+ cell
+
+Mirror the wsa8840 binding: boards that wire up the VI sense capture
+DAI must address playback and capture separately, so permit
+#sound-dai-cells = 1.
+
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Reviewed-by: Rob Herring (Arm) <robh@kernel.org>
+Link: https://lore.kernel.org/r/20261216080323.19893-7-srinivas.kandagatla@oss.qualcomm.com
+---
+ Documentation/devicetree/bindings/sound/qcom,wsa883x.yaml | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,wsa883x.yaml b/Documentation/devicetree/bindings/sound/qcom,wsa883x.yaml
+index 098f1df62c8c..c60b3fc3c023 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,wsa883x.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,wsa883x.yaml
+@@ -48,7 +48,10 @@ properties:
+     const: 0
+ 
+   '#sound-dai-cells':
+-    const: 0
++    enum: [0, 1]
++    description:
++      Must be 1 on boards which use the VI sense capture DAI, so that the
++      playback and capture DAIs can be addressed separately.
+ 
+ required:
+   - compatible
+-- 
+2.56.1
+

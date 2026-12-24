@@ -1,0 +1,104 @@
+From 5866a7dbfcff51efa0ba29adf74c332e1a6bb1e9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lo=C3=AFc=20Minier?= <loic.minier@oss.qualcomm.com>
+Date: Wed, 16 Dec 2026 21:53:35 +0100
+Subject: [PATCH 129/337] remoteproc: qcom: Add a helper to get the SSR name of
+ a remote processor
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Clients register for the SSR events of a remote processor with
+qcom_register_ssr_notifier(), by the SSR name its remoteproc driver
+defines. The device tree doesn't carry this name, and the labels it has
+for the processor don't match it reliably: e.g. on SC8280XP, the glink
+edge of the first NSP is labeled "nsp0" and its FastRPC channel "cdsp",
+while its SSR name is "cdsp0"; on Nord, the glink edges of the four CDSPs
+are all labeled "cdsp". The current users hardcode the name of the one
+processor they care about.
+
+Add qcom_rproc_ssr_name(), which returns the SSR name of the remote
+processor that a device is a child of, such as an rpmsg device of its
+glink edge, so a driver that serves channels of several remote
+processors can find their SSR events.
+
+Cc: stable@vger.kernel.org
+Signed-off-by: Loïc Minier <loic.minier@oss.qualcomm.com>
+---
+ drivers/remoteproc/qcom_common.c      | 28 +++++++++++++++++++++++++++
+ include/linux/remoteproc/qcom_rproc.h |  7 +++++++
+ 2 files changed, 35 insertions(+)
+
+diff --git a/drivers/remoteproc/qcom_common.c b/drivers/remoteproc/qcom_common.c
+index 6fd92c33392b..632e2381aaa7 100644
+--- a/drivers/remoteproc/qcom_common.c
++++ b/drivers/remoteproc/qcom_common.c
+@@ -530,6 +530,34 @@ void qcom_add_ssr_subdev(struct rproc *rproc, struct qcom_rproc_ssr *ssr,
+ }
+ EXPORT_SYMBOL_GPL(qcom_add_ssr_subdev);
+ 
++/**
++ * qcom_rproc_ssr_name() - SSR name of the remote processor of a device
++ * @dev:	device below a remoteproc, e.g. an rpmsg device of its glink edge
++ *
++ * The SSR name of a remote processor is defined by its remoteproc driver and
++ * may differ from the names of its other devices, such as its glink edge or
++ * the clients of its channels.
++ *
++ * Return: the name to pass to qcom_register_ssr_notifier() for the SSR events
++ * of the remote processor that @dev is a child of, or NULL if there is none.
++ */
++const char *qcom_rproc_ssr_name(struct device *dev)
++{
++	struct rproc_subdev *subdev;
++	struct rproc *rproc;
++
++	rproc = rproc_get_by_child(dev);
++	if (!rproc)
++		return NULL;
++
++	list_for_each_entry(subdev, &rproc->subdevs, node)
++		if (subdev->prepare == ssr_notify_prepare)
++			return to_ssr_subdev(subdev)->info->name;
++
++	return NULL;
++}
++EXPORT_SYMBOL_GPL(qcom_rproc_ssr_name);
++
+ /**
+  * qcom_remove_ssr_subdev() - remove subdevice as restart notification source
+  * @rproc:	rproc handle
+diff --git a/include/linux/remoteproc/qcom_rproc.h b/include/linux/remoteproc/qcom_rproc.h
+index 82b211518136..f855d5722551 100644
+--- a/include/linux/remoteproc/qcom_rproc.h
++++ b/include/linux/remoteproc/qcom_rproc.h
+@@ -1,6 +1,7 @@
+ #ifndef __QCOM_RPROC_H__
+ #define __QCOM_RPROC_H__
+ 
++struct device;
+ struct notifier_block;
+ 
+ /**
+@@ -28,6 +29,7 @@ struct qcom_ssr_notify_data {
+ 
+ void *qcom_register_ssr_notifier(const char *name, struct notifier_block *nb);
+ int qcom_unregister_ssr_notifier(void *notify, struct notifier_block *nb);
++const char *qcom_rproc_ssr_name(struct device *dev);
+ 
+ #else
+ 
+@@ -43,6 +45,11 @@ static inline int qcom_unregister_ssr_notifier(void *notify,
+ 	return 0;
+ }
+ 
++static inline const char *qcom_rproc_ssr_name(struct device *dev)
++{
++	return NULL;
++}
++
+ #endif
+ 
+ #endif
+-- 
+2.56.1
+

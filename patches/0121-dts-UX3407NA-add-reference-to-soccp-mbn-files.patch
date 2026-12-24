@@ -1,0 +1,25 @@
+From c2b9f412ad136c1a80eefab86e91427016014b41 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 11 Dec 2026 11:53:39 +0100
+Subject: [PATCH 121/337] dts: UX3407NA add reference to soccp mbn files
+
+---
+ arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index d1746845a609..5b65eed5e477 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -790,6 +790,8 @@ &remoteproc_cdsp {
+ };
+ 
+ &remoteproc_soccp {
++	firmware-name = "qcom/glymur/ASUSTeK/UX3407NA/soccp.mbn",
++                    "qcom/glymur/ASUSTeK/UX3407NA/soccp_dtb.mbn";
+ 	status = "okay";
+ };
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,26 @@
+From bc2b258834f9a017bafd4867fc709cf902d78d44 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Wed, 2 Dec 2026 21:28:36 +0100
+Subject: [PATCH 071/337] qcom: pci work around to avoid using stale data
+ during re-training
+
+---
+ drivers/pci/pci.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/pci/pci.c b/drivers/pci/pci.c
+index 7c6f2aba8144..0b74e3ce6339 100644
+--- a/drivers/pci/pci.c
++++ b/drivers/pci/pci.c
+@@ -4677,6 +4677,8 @@ int pcie_retrain_link(struct pci_dev *pdev, bool use_lt)
+ 		pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RL);
+ 	}
+ 
++	usleep_range(1000, 2000);
++
+ 	rc = pcie_wait_for_link_status(pdev, use_lt, !use_lt);
+ 
+ 	/*
+-- 
+2.56.1
+

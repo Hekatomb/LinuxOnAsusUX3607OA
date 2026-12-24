@@ -1,0 +1,293 @@
+From d62c73c706ceef59847cc157d8ed9d7c6b66cc97 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 12 Oct 2026 20:39:01 +0200
+Subject: [PATCH 196/337] ASoC: qcom: q6apm: Improve capture graph lifecycle
+ and GPR callback safety
+
+(cherry picked from commit 99de0ab3a5822b8b2ef08720ebfe954c5a3a9cd7)
+---
+ sound/soc/qcom/qdsp6/q6apm-dai.c | 139 ++++++++++++++++++++++++++-----
+ sound/soc/qcom/qdsp6/q6apm.c     |  18 ++--
+ 2 files changed, 132 insertions(+), 25 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index 3dcbaa64f2c0..1bc58b72f419 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -93,6 +93,8 @@ struct q6apm_dai_rtd {
+ 	snd_pcm_uframes_t queue_ptr;
+ 	bool next_track;
+ 	enum stream_state state;
++	bool graph_started;
++	struct mutex capture_lock;
+ 	struct q6apm_graph *graph;
+ 	spinlock_t lock;
+ 	bool notify_on_drain;
+@@ -236,6 +238,19 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_playback = {
+ 	.fifo_size =            0,
+ };
+ 
++/* Serialize the state test and READ submission against capture STOP. */
++static int q6apm_dai_queue_capture_read(struct q6apm_dai_rtd *prtd)
++{
++	int ret = 0;
++
++	mutex_lock(&prtd->capture_lock);
++	if (prtd->state == Q6APM_STREAM_RUNNING)
++		ret = q6apm_read(prtd->graph);
++	mutex_unlock(&prtd->capture_lock);
++
++	return ret;
++}
++
+ static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *priv)
+ {
+ 	struct q6apm_dai_rtd *prtd = priv;
+@@ -253,10 +268,17 @@ static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *
+ 
+ 		break;
+ 	case APM_CLIENT_EVENT_DATA_READ_DONE:
++		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
++			if (READ_ONCE(prtd->state) == Q6APM_STREAM_RUNNING) {
++				snd_pcm_period_elapsed(substream);
++				q6apm_dai_queue_capture_read(prtd);
++			}
++			break;
++		}
++
+ 		snd_pcm_period_elapsed(substream);
+ 		if (prtd->state == Q6APM_STREAM_RUNNING)
+ 			q6apm_read(prtd->graph);
+-
+ 		break;
+ 	default:
+ 		break;
+@@ -345,8 +367,23 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 	cfg.bit_width = prtd->bits_per_sample;
+ 	cfg.fmt = SND_AUDIOCODEC_PCM;
+ 	audioreach_set_default_channel_mapping(cfg.channel_map, runtime->channels);
+-	if (prtd->state) {
+-		/* clear the previous setup if any  */
++
++	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
++		mutex_lock(&prtd->capture_lock);
++		if (prtd->state != Q6APM_STREAM_IDLE)
++			prtd->state = Q6APM_STREAM_STOPPED;
++		mutex_unlock(&prtd->capture_lock);
++		if (prtd->graph_started) {
++			ret = q6apm_graph_stop(prtd->graph);
++			if (ret) {
++				dev_err(dev, "Failed to stop capture graph: %d\n", ret);
++				return ret;
++			}
++			prtd->graph_started = false;
++		}
++		if (prtd->state)
++			q6apm_free_fragments(prtd->graph, substream->stream);
++	} else if (prtd->state) {
+ 		q6apm_graph_stop(prtd->graph);
+ 		q6apm_free_fragments(prtd->graph, substream->stream);
+ 	}
+@@ -400,22 +437,20 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 		return ret;
+ 	}
+ 
+-	ret = q6apm_graph_start(prtd->graph);
+-	if (ret) {
+-		dev_err(dev, "Failed to Start Graph %d\n", ret);
+-		return ret;
+-	}
+-	if (!q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+-		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+-			int i;
+-			/* Queue the buffers for Capture ONLY after graph is started */
+-			for (i = 0; i < runtime->periods; i++)
+-				q6apm_read(prtd->graph);
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		ret = q6apm_graph_start(prtd->graph);
++		if (ret) {
++			dev_err(dev, "Failed to Start Graph %d\n", ret);
++			return ret;
+ 		}
+-	}
+ 
+-	/* Now that graph as been prepared and started update the internal state accordingly */
+-	prtd->state = Q6APM_STREAM_RUNNING;
++		prtd->state = Q6APM_STREAM_RUNNING;
++	} else {
++		/* Capture START and initial READs are deferred to the trigger callback. */
++		mutex_lock(&prtd->capture_lock);
++		prtd->state = Q6APM_STREAM_STOPPED;
++		mutex_unlock(&prtd->capture_lock);
++	}
+ 
+ 	return 0;
+ }
+@@ -449,16 +484,54 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
++	int i, read_ret, stop_ret;
+ 	int ret = 0;
+ 
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
++		if (substream->stream != SNDRV_PCM_STREAM_CAPTURE)
++			break;
++
++		if (prtd->graph_started)
++			break;
++
++		ret = q6apm_graph_start(prtd->graph);
++		if (ret)
++			break;
++
++		prtd->graph_started = true;
++		mutex_lock(&prtd->capture_lock);
++		prtd->state = Q6APM_STREAM_RUNNING;
++		mutex_unlock(&prtd->capture_lock);
++
++		if (!q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
++			for (i = 0; i < runtime->periods; i++) {
++				read_ret = q6apm_dai_queue_capture_read(prtd);
++				if (read_ret < 0) {
++					ret = read_ret;
++					goto stop_graph;
++				}
++			}
++		}
++		break;
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 		/* TODO support be handled via SoftPause Module */
+-		prtd->state = Q6APM_STREAM_STOPPED;
++		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
++			mutex_lock(&prtd->capture_lock);
++			prtd->state = Q6APM_STREAM_STOPPED;
++			mutex_unlock(&prtd->capture_lock);
++
++			/*
++			 * snd_pcm_period_elapsed() may invoke STOP from the GPR RX
++			 * worker. GRAPH_STOP waits for an ACK on that same worker,
++			 * so defer it to prepare() or close(). Keep graph_started set.
++			 */
++		} else {
++			prtd->state = Q6APM_STREAM_STOPPED;
++		}
+ 		prtd->queue_ptr = 0;
+ 		prtd->last_pos_index = 0;
+ 		break;
+@@ -469,6 +542,21 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
+ 		ret = -EINVAL;
+ 		break;
+ 	}
++	goto out;
++
++stop_graph:
++	mutex_lock(&prtd->capture_lock);
++	prtd->state = Q6APM_STREAM_STOPPED;
++	mutex_unlock(&prtd->capture_lock);
++	stop_ret = q6apm_graph_stop(prtd->graph);
++	if (stop_ret)
++		dev_err(component->dev,
++			"Failed to stop graph after READ queue error: %d\n",
++			stop_ret);
++	else
++		prtd->graph_started = false;
++
++out:
+ 
+ 	return ret;
+ }
+@@ -497,6 +585,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
+ 		return -ENOMEM;
+ 
+ 	spin_lock_init(&prtd->lock);
++	mutex_init(&prtd->capture_lock);
+ 	prtd->substream = substream;
+ 	prtd->graph = q6apm_graph_open(dev, event_handler, prtd, graph_id, substream->stream);
+ 	if (IS_ERR(prtd->graph)) {
+@@ -573,8 +662,18 @@ static int q6apm_dai_close(struct snd_soc_component *component,
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+ 
+-	if (prtd->state) {
+-		/* only stop graph that is started */
++	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
++		mutex_lock(&prtd->capture_lock);
++		prtd->state = Q6APM_STREAM_STOPPED;
++		mutex_unlock(&prtd->capture_lock);
++		if (prtd->graph_started) {
++			q6apm_graph_stop(prtd->graph);
++			prtd->graph_started = false;
++		}
++		if (prtd->state)
++			q6apm_free_fragments(prtd->graph, substream->stream);
++	} else if (prtd->state) {
++		/* Preserve the existing playback close lifecycle. */
+ 		q6apm_graph_stop(prtd->graph);
+ 		q6apm_free_fragments(prtd->graph, substream->stream);
+ 	}
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 4cb597d737b1..ae019e11e799 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -596,7 +596,7 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 		token = hdr->token & APM_WRITE_TOKEN_MASK;
+ 
+ 		done = data->payload;
+-		if (!graph->rx_data.buf) {
++		if (!graph->rx_data.buf || token >= graph->rx_data.num_periods) {
+ 			mutex_unlock(&graph->lock);
+ 			break;
+ 		}
+@@ -622,7 +622,7 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 		client_event = APM_CLIENT_EVENT_DATA_READ_DONE;
+ 		mutex_lock(&graph->lock);
+ 		rd_done = data->payload;
+-		if (!graph->tx_data.buf) {
++		if (!graph->tx_data.buf || hdr->token >= graph->tx_data.num_periods) {
+ 			mutex_unlock(&graph->lock);
+ 			break;
+ 		}
+@@ -793,9 +793,10 @@ int q6apm_graph_close(struct q6apm_graph *graph)
+ {
+ 	struct audioreach_graph *ar_graph = graph->ar_graph;
+ 
++	gpr_free_port(graph->port);
++
+ 	graph->ar_graph = NULL;
+ 	kref_put(&ar_graph->refcount, q6apm_put_audioreach_graph);
+-	gpr_free_port(graph->port);
+ 	kfree(graph);
+ 
+ 	return 0;
+@@ -828,14 +829,21 @@ EXPORT_SYMBOL_GPL(q6apm_graph_start);
+ int q6apm_graph_stop(struct q6apm_graph *graph)
+ {
+ 	struct audioreach_graph *ar_graph = graph->ar_graph;
++	int ret;
+ 
+ 	if (ar_graph->start_count == 0)
+ 		return 0;
+ 
+-	if (--ar_graph->start_count > 0)
++	if (ar_graph->start_count > 1) {
++		ar_graph->start_count--;
+ 		return 0;
++	}
++
++	ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
++	if (!ret)
++		ar_graph->start_count = 0;
+ 
+-	return audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(q6apm_graph_stop);
+ 
+-- 
+2.56.1
+

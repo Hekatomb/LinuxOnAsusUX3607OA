@@ -1,0 +1,438 @@
+From a16ec1045f642c8c5f20735a73fed281f4f877f1 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:16:09 +0530
+Subject: [PATCH 317/337] media: qcom: av1e: Encode frames and drain the
+ session
+
+A started session encodes one frame per HFI_CMD_SESSION_ENC_FRAME: the
+input planes, the output buffer and a tag. The firmware answers each
+frame on the MsgQ with the bitstream length, the picture type and the
+tag, and the input buffers it is done with. A DRAIN is answered after
+the frames submitted before it have been returned.
+
+Add av1e_session_process_frame(), which also sends the frame rate,
+bitrate and key frame changes made while streaming, and
+av1e_session_drain(). Forward the frame and drain responses through
+av1e_session_ops.
+
+The V4L2 mem2mem instance that feeds frames is added in the next patch.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ .../platform/qcom/av1e/av1e_hfi_defines.h     |  44 +++++
+ .../platform/qcom/av1e/av1e_hfi_packet.c      |  23 +++
+ .../media/platform/qcom/av1e/av1e_session.c   | 166 ++++++++++++++++++
+ .../media/platform/qcom/av1e/av1e_session.h   |  38 ++++
+ 4 files changed, 271 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+index 14c3b5748f2a..8ddc98d0a7ae 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+@@ -166,6 +166,7 @@
+ #define HFI_PROP_CODEC_CAPS_RESP_PAYLOAD_SIZE		15
+ 
+ #define HFI_CMD_SESSION_GET_SEQ_HEADER			0x02000001
++#define HFI_CMD_SESSION_ENC_FRAME			0x02000002
+ #define HFI_CMD_START_ACTIVE_FENCE			0x02000010
+ #define HFI_CMD_CLOSE_ACTIVE_FENCE			0x02000011
+ #define HFI_MSG_EVENT_NOTIFY_2				0x02000020
+@@ -251,6 +252,47 @@ struct av1e_hfi_cmd_get_seq_header_done {
+ 	u32 reserved[6];
+ };
+ 
++/* HFI_CMD_SESSION_ENCODE_FRAME_PACKET (HFI_DX_ARCH_VERSION_DX11 layout) */
++struct av1e_hfi_cmd_encode_frame {
++	u32 size;
++	u32 pts_hi;
++	u32 pts_lo;
++	u32 input[4];
++	u32 input_offset[4];
++	u32 output_len;
++	u32 output;
++	u32 output_offset;
++	u32 tag;
++	u32 eos;
++	u32 qp_packed[4];
++	u32 reserved1;
++	u32 encode_done_data_size;
++	u32 encode_done_data;
++	u32 reserved[9];
++};
++
++/* HFI_CMD_SESSION_ENCODE_FRAME_DONE_PACKET (HFI_DX_ARCH_VERSION_DX11 layout) */
++struct av1e_hfi_cmd_encode_frame_done {
++	u32 size;
++	u32 packet_type;
++	u32 session_id;
++	u32 error_type;
++	u32 picture_type;
++	u32 output_len;
++	u32 output_buffer;
++	u32 start_offset;
++	u32 dts_hi;
++	u32 dts_lo;
++	u32 pts_hi;
++	u32 pts_lo;
++	u32 tag;
++	u32 skip_frame;
++	u32 ltr_frame_info;
++	u32 obu_size[42];
++	u32 input_released[4];
++	u32 reserved[3];
++};
++
+ /* HFI_EVENT_NOTIFY_DATA */
+ struct av1e_hfi_event_notify {
+ 	u32 size;
+@@ -270,8 +312,10 @@ struct av1e_hfi_pkt {
+ 		u32 payload[16];
+ 		struct av1e_hfi_cmd_start_active_fence start_fence;
+ 		struct av1e_hfi_cmd_close_active_fence close_fence;
++		struct av1e_hfi_cmd_encode_frame enc_frame;
+ 		struct av1e_hfi_buffer buffer;
+ 		struct av1e_hfi_cmd_get_seq_header seq_header;
++		struct av1e_hfi_cmd_encode_frame_done enc_frame_done;
+ 		struct av1e_hfi_cmd_get_seq_header_done seq_hdr_done;
+ 		struct av1e_hfi_event_notify event_notify;
+ 	};
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+index 8c3ecdb9db22..01827b97ec06 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+@@ -258,6 +258,7 @@ int av1e_hfi_build_cmd_buffer(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratc
+  *
+  *   HFI_PROP_LINEAR_STRIDE_SCANLINE	struct av1e_res_reqs
+  *   HFI_CMD_SESSION_GET_SEQ_HEADER	struct av1e_seq_hdr
++ *   HFI_CMD_SESSION_ENC_FRAME		struct av1e_enc_frame
+  */
+ int av1e_hfi_build_multi_payload(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
+ 				 u32 cmd_prop, const void *payload, u32 sess_id)
+@@ -266,6 +267,7 @@ int av1e_hfi_build_multi_payload(struct av1e_hfi_data *hfi, u8 *scratch, u32 scr
+ 	u32 pkt_size = AV1E_HFI_HEADER_SIZE + AV1E_HFI_PACKET_SIZE;
+ 	u32 host_flags = HFI_HOST_FLAGS_NONE;
+ 	const struct av1e_res_reqs *res_req;
++	const struct av1e_enc_frame *frame;
+ 	const struct av1e_seq_hdr *seq_hdr;
+ 	u32 payload_info;
+ 	int ret;
+@@ -293,6 +295,27 @@ int av1e_hfi_build_multi_payload(struct av1e_hfi_data *hfi, u8 *scratch, u32 scr
+ 		pkt->seq_header.seq_header_done = seq_hdr->done_buff;
+ 		pkt->seq_header.seq_header_done_size = seq_hdr->done_buff_size;
+ 		break;
++	case HFI_CMD_SESSION_ENC_FRAME:
++		frame = payload;
++		pkt_size += sizeof(pkt->enc_frame);
++		payload_info = HFI_PAYLOAD_STRUCTURE;
++		host_flags = HFI_HOST_FLAGS_RESPONSE_REQUIRED;
++		memset(&pkt->enc_frame, 0, sizeof(pkt->enc_frame));
++		pkt->enc_frame.size = sizeof(pkt->enc_frame);
++		pkt->enc_frame.pts_hi = upper_32_bits(frame->timestamp);
++		pkt->enc_frame.pts_lo = lower_32_bits(frame->timestamp);
++		memcpy(pkt->enc_frame.input, frame->input, sizeof(frame->input));
++		memcpy(pkt->enc_frame.input_offset, frame->input_offset,
++		       sizeof(frame->input_offset));
++		pkt->enc_frame.output_len = frame->output_len;
++		pkt->enc_frame.output = frame->output;
++		pkt->enc_frame.output_offset = frame->output_offset;
++		pkt->enc_frame.tag = frame->tag;
++		pkt->enc_frame.eos = frame->eos;
++		memcpy(pkt->enc_frame.qp_packed, frame->qp_packed, sizeof(frame->qp_packed));
++		pkt->enc_frame.encode_done_data_size = frame->done_buff_size;
++		pkt->enc_frame.encode_done_data = frame->done_buff;
++		break;
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+diff --git a/drivers/media/platform/qcom/av1e/av1e_session.c b/drivers/media/platform/qcom/av1e/av1e_session.c
+index 8962ea74a46e..2fcd626aabbc 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_session.c
++++ b/drivers/media/platform/qcom/av1e/av1e_session.c
+@@ -304,6 +304,8 @@ static int av1e_session_send_rc_prop(struct av1e_session *sess)
+ 	if (ret)
+ 		return ret;
+ 
++	/* The peak the FW has, a dynamic bitrate is checked against it */
++	p->peak_bitrate = peak;
+ 	if (peak) {
+ 		ret = av1e_sess_send(sess, HFI_PROP_TOTAL_PEAK_BITRATE, peak);
+ 		if (ret)
+@@ -417,6 +419,87 @@ static int av1e_session_cmd_stop(struct av1e_session *sess, const void *arg)
+ 	return av1e_sess_send(sess, HFI_CMD_CLOSE, 0);
+ }
+ 
++static int av1e_session_cmd_drain(struct av1e_session *sess, const void *arg)
++{
++	/* Under core->lock: a STOP submitted before this one wins */
++	if (av1e_session_get_state(sess) != AV1E_SESS_DRAINING)
++		return -EINVAL;
++
++	return av1e_sess_send(sess, HFI_CMD_DRAIN, 0);
++}
++
++struct av1e_session_frame_args {
++	const struct av1e_enc_frame *frame;
++	struct av1e_dyn_props *dyn;
++};
++
++/* Dynamic properties, the subset V4L2 can change while streaming */
++static int av1e_session_send_dyn_props(struct av1e_session *sess, struct av1e_dyn_props *dyn)
++{
++	struct av1e_session_prop *p = &sess->prop;
++	int ret;
++
++	if (dyn->frame_rate_chng) {
++		ret = av1e_sess_send(sess, HFI_PROP_FRAME_RATE, dyn->frame_rate);
++		if (ret)
++			return ret;
++		p->frame_rate = dyn->frame_rate;
++		dyn->frame_rate_chng = false;
++	}
++
++	if (dyn->bitrate_chng && p->rc_mode != AV1E_RC_QUALITY) {
++		/* Raised first, the FW never has a bitrate above the peak */
++		if (dyn->bitrate > p->peak_bitrate) {
++			ret = av1e_sess_send(sess, HFI_PROP_TOTAL_PEAK_BITRATE, dyn->bitrate);
++			if (ret)
++				return ret;
++			p->peak_bitrate = dyn->bitrate;
++		}
++
++		ret = av1e_sess_send(sess, HFI_PROP_TOTAL_BITRATE, dyn->bitrate);
++		if (ret)
++			return ret;
++		p->bitrate = dyn->bitrate;
++	}
++	dyn->bitrate_chng = false;
++
++	if (dyn->inject_key_frame) {
++		ret = av1e_sess_send(sess, HFI_PROP_REQUEST_SYNC_FRAME,
++				     HFI_SYNC_FRAME_REQUEST_WITH_PREFIX_SEQ_HDR);
++		if (ret)
++			return ret;
++		dyn->inject_key_frame = false;
++	}
++
++	return 0;
++}
++
++/* Frames and drains are accepted from STARTED until the session stops or fails */
++static bool av1e_session_can_encode(enum av1e_session_state state)
++{
++	return state == AV1E_SESS_STARTED || state == AV1E_SESS_ACTIVE ||
++	       state == AV1E_SESS_DRAINED;
++}
++
++static int av1e_session_cmd_frame(struct av1e_session *sess, const void *arg)
++{
++	const struct av1e_session_frame_args *args = arg;
++	int ret;
++
++	/* Under core->lock: a STOP submitted before this one wins */
++	if (!av1e_session_can_encode(av1e_session_get_state(sess)))
++		return -EINVAL;
++
++	if (args->dyn) {
++		ret = av1e_session_send_dyn_props(sess, args->dyn);
++		if (ret)
++			return ret;
++	}
++
++	return av1e_hfi_send_multi_payload(sess->core, HFI_CMD_SESSION_ENC_FRAME, args->frame,
++					   sess->id);
++}
++
+ /*
+  * Linear NV12 only. Fills @r (input layout) and @bits_size, with no session
+  * so that the format ioctls can use it.
+@@ -755,6 +838,56 @@ int av1e_session_stop(struct av1e_session *sess)
+ 	return ret;
+ }
+ 
++int av1e_session_process_frame(struct av1e_session *sess, const struct av1e_enc_frame *frame,
++			       struct av1e_dyn_props *dyn)
++{
++	struct av1e_session_frame_args args = { .frame = frame, .dyn = dyn };
++	int ret;
++
++	if (!av1e_session_can_encode(av1e_session_get_state(sess)))
++		return -EINVAL;
++
++	ret = av1e_session_submit(sess, av1e_session_cmd_frame, &args);
++	if (ret)
++		return ret;
++
++	spin_lock(&sess->core->sess_lock);
++	if (sess->state == AV1E_SESS_STARTED || sess->state == AV1E_SESS_DRAINED)
++		sess->state = AV1E_SESS_ACTIVE;
++	spin_unlock(&sess->core->sess_lock);
++
++	return 0;
++}
++
++int av1e_session_drain(struct av1e_session *sess)
++{
++	enum av1e_session_state prev;
++	bool can_drain;
++	int ret;
++
++	spin_lock(&sess->core->sess_lock);
++	prev = sess->state;
++	can_drain = av1e_session_can_encode(prev);
++	if (can_drain)
++		sess->state = AV1E_SESS_DRAINING;
++	spin_unlock(&sess->core->sess_lock);
++
++	if (!can_drain)
++		return -EINVAL;
++
++	ret = av1e_session_submit(sess, av1e_session_cmd_drain, NULL);
++
++	/* A stop, an error or the DRAIN response since then keeps its state */
++	spin_lock(&sess->core->sess_lock);
++	if (ret && sess->state == AV1E_SESS_DRAINING)
++		sess->state = prev;
++	spin_unlock(&sess->core->sess_lock);
++	if (ret)
++		wake_up_all(&sess->state_wq);
++
++	return ret;
++}
++
+ /* Fence completion: wake the submitters that wait for space or for a fence */
+ void av1e_session_process_fence(struct av1e_core *core)
+ {
+@@ -862,6 +995,24 @@ void av1e_session_process_msg_pkt(struct av1e_core *core, struct av1e_hfi_pkt *p
+ 	dev_dbg(core->dev, "MsgQ: session %u type 0x%08x flags 0x%x\n", sess_id, type, flags);
+ 
+ 	switch (type) {
++	case HFI_CMD_SESSION_ENC_FRAME:
++		if (!av1e_session_pkt_has(pkt, offsetof(struct av1e_hfi_cmd_encode_frame_done,
++							reserved))) {
++			dev_err(core->dev, "session %u: short ENC_FRAME done %u\n", sess_id,
++				pkt->header.size);
++			av1e_session_error(sess);
++			break;
++		}
++		if (!ok)
++			dev_err(core->dev, "session %u: encode error 0x%x flags 0x%x tag %u\n",
++				sess_id, pkt->enc_frame_done.error_type, flags,
++				pkt->enc_frame_done.tag);
++		if (sess->ops && sess->ops->frame_done)
++			sess->ops->frame_done(sess, &pkt->enc_frame_done, !ok);
++		/* The buffer is returned first, then a broken session fails */
++		if (flags & (HFI_FW_FLAGS_SESSION_ERROR | HFI_FW_FLAGS_SYSTEM_ERROR))
++			av1e_session_error(sess);
++		break;
+ 	case HFI_CMD_SESSION_GET_SEQ_HEADER:
+ 		if (!av1e_session_pkt_has(pkt, sizeof(pkt->seq_hdr_done))) {
+ 			dev_err(core->dev, "session %u: short seq header reply, flags 0x%x\n",
+@@ -878,6 +1029,21 @@ void av1e_session_process_msg_pkt(struct av1e_core *core, struct av1e_hfi_pkt *p
+ 		dev_dbg(core->dev, "session %u: seq header %u bytes\n", sess_id,
+ 			sess->seq_hdr.len);
+ 		break;
++	case HFI_CMD_DRAIN:
++		if (!ok) {
++			av1e_session_error(sess);
++			break;
++		}
++		if (!av1e_session_transition(sess, AV1E_SESS_DRAINING, AV1E_SESS_DRAINED)) {
++			/* A stop ends the drain, the FW still answers it */
++			enum av1e_session_state state = av1e_session_get_state(sess);
++
++			if (state != AV1E_SESS_STOPPING && state != AV1E_SESS_STOPPED)
++				dev_warn(core->dev, "session %u: unexpected drain done\n", sess_id);
++		}
++		if (sess->ops && sess->ops->drain_done)
++			sess->ops->drain_done(sess);
++		break;
+ 	case HFI_CMD_OPEN:
+ 		if (!ok)
+ 			av1e_session_error(sess);
+diff --git a/drivers/media/platform/qcom/av1e/av1e_session.h b/drivers/media/platform/qcom/av1e/av1e_session.h
+index 9b3f5a197e70..d5bcf770f737 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_session.h
++++ b/drivers/media/platform/qcom/av1e/av1e_session.h
+@@ -11,6 +11,7 @@
+ #include <linux/wait.h>
+ 
+ struct av1e_core;
++struct av1e_hfi_cmd_encode_frame_done;
+ struct av1e_hfi_pkt;
+ struct av1e_session;
+ 
+@@ -24,6 +25,9 @@ enum av1e_session_state {
+ 	AV1E_SESS_CREATED,
+ 	AV1E_SESS_STARTING,
+ 	AV1E_SESS_STARTED,
++	AV1E_SESS_ACTIVE,
++	AV1E_SESS_DRAINING,
++	AV1E_SESS_DRAINED,
+ 	AV1E_SESS_STOPPING,
+ 	AV1E_SESS_STOPPED,
+ 	AV1E_SESS_ERROR,
+@@ -62,6 +66,21 @@ struct av1e_seq_hdr {
+ 	u32 len;
+ };
+ 
++/* Frame encode request (HFI_CMD_SESSION_ENC_FRAME) */
++struct av1e_enc_frame {
++	u64 timestamp;
++	u32 input[4];
++	u32 input_offset[4];
++	u32 output_len;
++	u32 output;
++	u32 output_offset;
++	u32 tag;
++	u32 eos;
++	u32 qp_packed[4];
++	u32 done_buff;
++	u32 done_buff_size;
++};
++
+ struct av1e_session_prop {
+ 	u32 input_width;
+ 	u32 input_height;
+@@ -86,13 +105,29 @@ struct av1e_session_prop {
+ 	u32 max_qp;
+ };
+ 
++/* Per frame changes */
++struct av1e_dyn_props {
++	bool frame_rate_chng;
++	u32 frame_rate;			/* Q16 */
++	bool bitrate_chng;
++	u32 bitrate;
++	bool inject_key_frame;
++};
++
+ /*
+  * struct av1e_session_ops - MsgQ events forwarded to the V4L2 instance
+  *
++ * @frame_done: HFI_CMD_SESSION_ENC_FRAME done, @error set unless the FW
++ *	reported success. Runs in the IRQ thread.
++ * @drain_done: HFI_CMD_DRAIN done, all frames before it have been returned.
++ *	Runs in the IRQ thread.
+  * @error: session or core error. Runs in the IRQ thread with
+  *	core->sess_lock held, must not sleep.
+  */
+ struct av1e_session_ops {
++	void (*frame_done)(struct av1e_session *sess,
++			   const struct av1e_hfi_cmd_encode_frame_done *done, bool error);
++	void (*drain_done)(struct av1e_session *sess);
+ 	void (*error)(struct av1e_session *sess);
+ };
+ 
+@@ -134,6 +169,9 @@ int av1e_session_create(struct av1e_session *sess);
+ void av1e_session_destroy(struct av1e_session *sess);
+ int av1e_session_start(struct av1e_session *sess);
+ int av1e_session_stop(struct av1e_session *sess);
++int av1e_session_process_frame(struct av1e_session *sess, const struct av1e_enc_frame *frame,
++			       struct av1e_dyn_props *dyn);
++int av1e_session_drain(struct av1e_session *sess);
+ 
+ void av1e_session_process_msg_pkt(struct av1e_core *core, struct av1e_hfi_pkt *pkt);
+ void av1e_session_process_fence(struct av1e_core *core);
+-- 
+2.56.1
+

@@ -1,0 +1,164 @@
+From d16edf2d6631bda410e2c7c47b2cc50763e63c2b Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Sat, 14 Nov 2026 01:00:21 +0100
+Subject: [PATCH 018/337] debug: coresight: Add SysRq ETF1 freeze and trace
+ dump
+
+---
+ .../hwtracing/coresight/coresight-tmc-core.c  | 119 ++++++++++++++++++
+ 1 file changed, 119 insertions(+)
+
+diff --git a/drivers/hwtracing/coresight/coresight-tmc-core.c b/drivers/hwtracing/coresight/coresight-tmc-core.c
+index 2e67e4a6d963..0aa794fc948b 100644
+--- a/drivers/hwtracing/coresight/coresight-tmc-core.c
++++ b/drivers/hwtracing/coresight/coresight-tmc-core.c
+@@ -21,6 +21,8 @@
+ #include <linux/slab.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/spinlock.h>
++#include <linux/atomic.h>
++#include <linux/sysrq.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -32,6 +34,120 @@
+ #include "coresight-priv.h"
+ #include "coresight-tmc.h"
+ 
++/* Local Glymur debugging: one successful ETF1 snapshot per driver load. */
++#define ETF1_SYSRQ_SIZE 4096
++static struct tmc_drvdata *etf1_sysrq_target;
++static atomic_t etf1_sysrq_busy = ATOMIC_INIT(0);
++static u8 etf1_sysrq_buf[ETF1_SYSRQ_SIZE];
++
++static void etf1_sysrq_dump(u8 key)
++{
++	struct tmc_drvdata *d = READ_ONCE(etf1_sysrq_target);
++	unsigned long flags;
++	u32 ffcr, sts = 0, rrp = 0, rwp = 0, word;
++	unsigned int len = 0, i;
++	int ret = -EBUSY;
++
++	if (!d || atomic_cmpxchg(&etf1_sysrq_busy, 0, 1))
++		return;
++
++	/* Never wait for a lock owned by a potentially stalled CPU. */
++	if (!raw_spin_trylock_irqsave(&d->spinlock, flags))
++		goto report;
++
++	/* Only touch an already powered, active sysfs sink. */
++	if (d->reading || coresight_get_mode(d->csdev) != CS_MODE_SYSFS ||
++	    !pm_runtime_active(d->csdev->dev.parent) ||
++	    d->size != ETF1_SYSRQ_SIZE)
++		goto unlock;
++
++	CS_UNLOCK(d->base);
++	if (!(readl_relaxed(d->base + TMC_CTL) & TMC_CTL_CAPT_EN) ||
++	    readl_relaxed(d->base + TMC_MODE) != TMC_MODE_CIRCULAR_BUFFER) {
++		ret = -EINVAL;
++		goto relock;
++	}
++
++	/* Same stop sequence as tmc_flush_and_stop(), but check errors. */
++	if (!(readl_relaxed(d->base + TMC_FFSR) & TMC_FFSR_FT_STOPPED)) {
++		ffcr = readl_relaxed(d->base + TMC_FFCR);
++		ffcr |= TMC_FFCR_STOP_ON_FLUSH;
++		writel_relaxed(ffcr, d->base + TMC_FFCR);
++		writel_relaxed(ffcr | BIT(TMC_FFCR_FLUSHMAN_BIT),
++			       d->base + TMC_FFCR);
++		ret = coresight_timeout(&d->csdev->access, TMC_FFCR,
++					TMC_FFCR_FLUSHMAN_BIT, 0);
++		if (ret)
++			goto relock;
++	}
++	ret = coresight_timeout(&d->csdev->access, TMC_STS,
++				TMC_STS_TMCREADY_BIT, 1);
++	if (ret)
++		goto relock;
++
++	sts = readl_relaxed(d->base + TMC_STS);
++	rrp = readl_relaxed(d->base + TMC_RRP);
++	rwp = readl_relaxed(d->base + TMC_RWP);
++	/* RRD is destructive: read only once, and never beyond the SRAM. */
++	while (len < sizeof(etf1_sysrq_buf)) {
++		word = readl_relaxed(d->base + TMC_RRD);
++		if (word == U32_MAX)
++			break;
++		memcpy(etf1_sysrq_buf + len, &word, sizeof(word));
++		len += sizeof(word);
++	}
++	if ((sts & TMC_STS_FULL) && len >= 16)
++		coresight_insert_barrier_packet((char *)etf1_sysrq_buf);
++	/* Leave the formatter stopped; normal source/sink teardown is separate. */
++relock:
++	CS_LOCK(d->base);
++unlock:
++	raw_spin_unlock_irqrestore(&d->spinlock, flags);
++report:
++	/* Do not enter the console path while holding the TMC lock. */
++	pr_info("ETF1-SYSRQ: ret=%d len=%u sts=%#x rrp=%#x rwp=%#x\n",
++		ret, len, sts, rrp, rwp);
++	if (ret) {
++		atomic_set(&etf1_sysrq_busy, 0);
++		return;
++	}
++	for (i = 0; i < len; i += 32)
++		pr_info("ETF1-SYSRQ: %04x %*phN\n", i,
++			(int)min(32U, len - i), etf1_sysrq_buf + i);
++	pr_info("ETF1-SYSRQ: END\n");
++}
++
++static const struct sysrq_key_op etf1_sysrq_op = {
++	.handler = etf1_sysrq_dump,
++	.help_msg = "dump-etf1(y)",
++	.action_msg = "Freeze and dump CoreSight ETF1",
++	.enable_mask = SYSRQ_ENABLE_DUMP,
++};
++
++static void etf1_sysrq_register(struct tmc_drvdata *d)
++{
++	int ret;
++
++	if (d->config_type != TMC_CONFIG_TYPE_ETF ||
++	    strcmp(dev_name(&d->csdev->dev), "tmc_etf1"))
++		return;
++	atomic_set(&etf1_sysrq_busy, 0);
++	WRITE_ONCE(etf1_sysrq_target, d);
++	ret = register_sysrq_key('y', &etf1_sysrq_op);
++	if (ret) {
++		WRITE_ONCE(etf1_sysrq_target, NULL);
++		dev_warn(&d->csdev->dev, "ETF1 SysRq registration failed: %d\n", ret);
++	}
++}
++
++static void etf1_sysrq_unregister(struct tmc_drvdata *d)
++{
++	if (READ_ONCE(etf1_sysrq_target) != d)
++		return;
++	unregister_sysrq_key('y', &etf1_sysrq_op);
++	WRITE_ONCE(etf1_sysrq_target, NULL);
++}
++
+ int tmc_wait_for_tmcready(struct tmc_drvdata *drvdata)
+ {
+ 	struct coresight_device *csdev = drvdata->csdev;
+@@ -879,6 +995,7 @@ static int __tmc_probe(struct device *dev, struct resource *res)
+ 		coresight_unregister(drvdata->csdev);
+ 		goto out;
+ 	}
++	etf1_sysrq_register(drvdata);
+ 
+ out:
+ 	if (is_tmc_crashdata_valid(drvdata) &&
+@@ -924,6 +1041,8 @@ static void __tmc_remove(struct device *dev)
+ {
+ 	struct tmc_drvdata *drvdata = dev_get_drvdata(dev);
+ 
++	etf1_sysrq_unregister(drvdata);
++
+ 	/*
+ 	 * Since misc_open() holds a refcount on the f_ops, which is
+ 	 * etb fops in this case, device is there until last file
+-- 
+2.56.1
+

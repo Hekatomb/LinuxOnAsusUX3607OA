@@ -1,0 +1,480 @@
+From 515356fd6575baa7f889060f66521486d0f605e7 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Fri, 9 Oct 2026 11:16:01 +0800
+Subject: [PATCH 172/337] drm/msm/dp: Unwind resources when enabling a stream
+ fails
+
+Stream enable can fail after acquiring a runtime PM reference or
+starting the link. Returning directly leaks those resources, while a
+later disable can release a reference that was never acquired.
+
+Track the stream PM reference and whether mainlink startup was
+attempted. Use one rollback path for prepare, enable and post-enable
+failures, and share the bookkeeping with normal disable to avoid
+repeated release.
+
+Keep AUX available for a connected external DP peer, including a
+dongle without a downstream sink. If mainlink startup was attempted,
+restore the AUX PHY after link shutdown, since partial startup can
+power down AUX as well. Use plugged_lock to serialize this decision
+with HPD processing, keeping rollback in the same critical section as
+the failed enable. Release the lock before eDP unplug handling and
+runtime PM put; leave the connection PM reference for the HPD path to
+release.
+
+Only access mainlink and SDP registers while the link clocks are
+enabled. Startup or link reinitialization can fail with those clocks
+already off; keep the controller reset and remaining PHY cleanup
+independent of them.
+
+With ownership tracking and rollback in place, propagate errors from
+PHY initialization, configuration, power-on, eDP discovery and stream
+retraining. Do not mark failed PHY initialization as successful, and
+balance resources in the plug, detect and runtime resume paths as
+well.
+
+Disable the sink training pattern before returning a retraining error,
+while AUX is still available. Preserve the original training error for
+the caller to unwind the stream resources.
+
+Assisted-by: LLM
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit 6eda34ce99cac8b7235918b82f97d4f379cbf92c)
+---
+ drivers/gpu/drm/msm/dp/dp_ctrl.c    |  42 +++++---
+ drivers/gpu/drm/msm/dp/dp_ctrl.h    |   2 +-
+ drivers/gpu/drm/msm/dp/dp_display.c | 160 +++++++++++++++++++---------
+ 3 files changed, 139 insertions(+), 65 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 8917ce1683d4..11573c75bb50 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -1904,21 +1904,26 @@ static int msm_dp_ctrl_enable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl,
+ 	ctrl->phy_opts.dp.ssc = drm_dp_max_downspread(dpcd);
+ 
+ 	ret = phy_configure(phy, &ctrl->phy_opts);
+-	if (ret)
++	if (ret) {
+ 		dev_err(ctrl->dev, "phy_configure failed: %d\n", ret);
++		return ret;
++	}
+ 
+ 	if (!ctrl->phy_powered) {
+ 		ret = phy_power_on(phy);
+-		if (ret)
++		if (ret) {
+ 			dev_err(ctrl->dev, "phy_power_on failed: %d\n", ret);
+-		else
+-			ctrl->phy_powered = true;
++			return ret;
++		}
++		ctrl->phy_powered = true;
+ 	}
+ 
+ 	dev_pm_opp_set_rate(ctrl->dev, ctrl->link->link_params.rate * 1000);
+ 	ret = msm_dp_ctrl_link_clk_enable(&ctrl->msm_dp_ctrl);
+-	if (ret)
++	if (ret) {
+ 		DRM_ERROR("Unable to start link clocks. ret=%d\n", ret);
++		msm_dp_ctrl_phy_power_off(ctrl);
++	}
+ 
+ 	drm_dbg_dp(ctrl->drm_dev, "link rate=%d\n", ctrl->link->link_params.rate);
+ 
+@@ -2032,7 +2037,7 @@ static void msm_dp_ctrl_phy_reset(struct msm_dp_ctrl_private *ctrl)
+ 	msm_dp_write_ahb(ctrl, REG_DP_PHY_CTRL, 0x0);
+ }
+ 
+-void msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl)
++int msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl)
+ {
+ 	struct msm_dp_ctrl_private *ctrl;
+ 	struct phy *phy;
+@@ -2041,7 +2046,7 @@ void msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl)
+ 	phy = ctrl->phy;
+ 
+ 	msm_dp_ctrl_phy_reset(ctrl);
+-	phy_init(phy);
++	return phy_init(phy);
+ }
+ 
+ void msm_dp_ctrl_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl)
+@@ -2073,7 +2078,9 @@ static int msm_dp_ctrl_reinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
+ 	 */
+ 	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
+ 
+-	msm_dp_ctrl_phy_power_off(ctrl);
++	ret = msm_dp_ctrl_phy_power_off(ctrl);
++	if (ret)
++		return ret;
+ 	/* hw recommended delay before re-enabling clocks */
+ 	msleep(20);
+ 
+@@ -2090,16 +2097,21 @@ static int msm_dp_ctrl_deinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
+ 					     struct msm_dp_panel *panel)
+ {
+ 	struct phy *phy;
++	int ret;
+ 
+ 	phy = ctrl->phy;
+ 
+-	msm_dp_ctrl_mainlink_disable(ctrl);
++	/* Reinitializing the link may already have disabled its clocks. */
++	if (ctrl->link_clks_on)
++		msm_dp_ctrl_mainlink_disable(ctrl);
+ 
+ 	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
+ 
+ 	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
+ 
+-	msm_dp_ctrl_phy_power_off(ctrl);
++	ret = msm_dp_ctrl_phy_power_off(ctrl);
++	if (ret)
++		return ret;
+ 
+ 	/* aux channel down, reinit phy */
+ 	phy_exit(phy);
+@@ -2639,7 +2651,7 @@ int msm_dp_ctrl_prepare_stream_on(struct msm_dp_ctrl *msm_dp_ctrl,
+ 	}
+ 
+ 	if (force_link_train || !msm_dp_ctrl_channel_eq_ok(ctrl))
+-		msm_dp_ctrl_link_retrain(ctrl, panel);
++		ret = msm_dp_ctrl_link_retrain(ctrl, panel);
+ 
+ 	/* stop txing train pattern to end link training */
+ 	msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
+@@ -2691,8 +2703,10 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
+ 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
+ 
+ 	ret = msm_dp_ctrl_wait4video_ready(ctrl);
+-	if (ret)
++	if (ret) {
++		msm_dp_ctrl_off_pixel_clk(msm_dp_ctrl, panel->stream_id);
+ 		return ret;
++	}
+ 
+ 	mainlink_ready = msm_dp_ctrl_mainlink_ready(ctrl);
+ 	drm_dbg_dp(ctrl->drm_dev,
+@@ -2721,7 +2735,9 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 
+-	msm_dp_ctrl_mainlink_disable(ctrl);
++	/* Link startup may have failed before enabling the link clocks. */
++	if (ctrl->link_clks_on)
++		msm_dp_ctrl_mainlink_disable(ctrl);
+ 
+ 	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
+ 
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.h b/drivers/gpu/drm/msm/dp/dp_ctrl.h
+index 80d9258501b4..8e8584ff6013 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.h
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.h
+@@ -41,7 +41,7 @@ struct msm_dp_ctrl *msm_dp_ctrl_get(struct device *dev,
+ 
+ void msm_dp_ctrl_reset(struct msm_dp_ctrl *msm_dp_ctrl,
+ 		       struct msm_dp_panel *panel);
+-void msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl);
++int msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl);
+ void msm_dp_ctrl_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl);
+ void msm_dp_ctrl_irq_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl);
+ 
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 82ec1e70aece..eeb03ae55d65 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -57,6 +57,7 @@ struct msm_dp_display_private {
+ 	/* Serializes HPD, stream and PSR operations while runtime active. */
+ 	struct mutex plugged_lock;
+ 	bool plugged;
++	bool prepared; /* Link up with a stream PM reference held. */
+ 
+ 	struct drm_device *drm_dev;
+ 
+@@ -330,22 +331,26 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
+  *
+  * Prepare DP PHY for the AUX transactions to succeed.
+  *
+- * Returns: true if this call has initliazed the PHY and false if the PHY has
+- * already been setup beforehand.
++ * Returns: 1 if this call initialized the PHY, 0 if it was already
++ * initialized, or a negative error code on failure.
+  */
+-static bool msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
++static int msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
+ {
++	int ret;
++
+ 	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
+ 		dp->msm_dp_display.connector_type, dp->core_initialized,
+ 		dp->phy_initialized);
+ 
+ 	if (!dp->phy_initialized) {
+-		msm_dp_ctrl_phy_init(dp->ctrl);
++		ret = msm_dp_ctrl_phy_init(dp->ctrl);
++		if (ret)
++			return ret;
+ 		dp->phy_initialized = true;
+-		return true;
++		return 1;
+ 	}
+ 
+-	return false;
++	return 0;
+ }
+ 
+ static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
+@@ -433,7 +438,13 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+ 
+ 	msm_dp_aux_enable_xfers(dp->aux, true);
+ 
+-	msm_dp_display_host_phy_init(dp);
++	ret = msm_dp_display_host_phy_init(dp);
++	if (ret < 0) {
++		msm_dp_aux_enable_xfers(dp->aux, false);
++		mutex_unlock(&dp->plugged_lock);
++		pm_runtime_put_sync(&pdev->dev);
++		return ret;
++	}
+ 
+ 	ret = msm_dp_display_process_hpd_high(dp);
+ 
+@@ -485,7 +496,7 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
+ 		drm_edid_connector_update(dp->msm_dp_display.connector, NULL);
+ 
+ 	/* triggered by irq_hdp with sink_count = 0 */
+-	if (dp->link->sink_count == 0)
++	if (!dp->prepared && !dp->link->sink_count)
+ 		msm_dp_display_host_phy_exit(dp);
+ 
+ 	/*
+@@ -639,30 +650,58 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
+ 	return 0;
+ }
+ 
++static void msm_dp_display_teardown_link_locked(struct msm_dp_display_private *dp)
++{
++	bool keep_aux;
++	int ret;
++
++	lockdep_assert_held(&dp->plugged_lock);
++
++	keep_aux = !dp->msm_dp_display.is_edp && dp->plugged &&
++		   msm_dp_aux_is_link_connected(dp->aux);
++
++	if (keep_aux && !dp->link->sink_count && dp->phy_initialized)
++		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, true);
++
++	msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
++	msm_dp_display_host_phy_exit(dp);
++
++	if (keep_aux) {
++		ret = msm_dp_display_host_phy_init(dp);
++		if (ret < 0) {
++			DRM_ERROR("Failed to restore AUX PHY: %d\n", ret);
++			msm_dp_aux_enable_xfers(dp->aux, false);
++		}
++	}
++
++	dp->msm_dp_display.power_on = false;
++	dp->prepared = false;
++}
++
+ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
+ {
+-	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+-	int rc = 0;
+-	bool force_link_train = false;
++	int rc;
+ 
+ 	lockdep_assert_held(&dp->plugged_lock);
+ 
+-	if (dp->link->sink_count == 0)
++	if (!dp->link->sink_count)
+ 		return -ENOTCONN;
+ 
+-	if (!msm_dp_display->power_on) {
+-		msm_dp_display_host_phy_init(dp);
+-		force_link_train = true;
+-	}
++	rc = msm_dp_display_host_phy_init(dp);
++	if (rc < 0)
++		return rc;
+ 
+ 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
+ 	if (rc) {
+-		DRM_ERROR("Failed link training (rc=%d)\n", rc);
+-		// TODO: schedule drm_connector_set_link_status_property()
++		/* Failed training already stopped the link. See 190629f1cdcd. */
++		if (!dp->plugged)
++			msm_dp_display_host_phy_exit(dp);
+ 		return rc;
+ 	}
+ 
+-	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
++	/* From here even a failed stream setup needs a link teardown. */
++	dp->prepared = true;
++	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, true);
+ }
+ 
+ static int msm_dp_display_enable(struct msm_dp_display_private *dp,
+@@ -927,7 +966,12 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ 	mutex_lock(&priv->plugged_lock);
+ 	put = false;
+ 
+-	phy_deinit = msm_dp_display_host_phy_init(priv);
++	ret = msm_dp_display_host_phy_init(priv);
++	if (ret < 0) {
++		put = true;
++		goto unlock;
++	}
++	phy_deinit = ret;
+ 
+ 	msm_dp_aux_enable_xfers(priv->aux, true);
+ 
+@@ -978,6 +1022,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ 
+ 		put = true;
+ 	}
++unlock:
+ 	mutex_unlock(&priv->plugged_lock);
+ 
+ 	if (put)
+@@ -1350,6 +1395,7 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
+ static int msm_dp_pm_runtime_resume(struct device *dev)
+ {
+ 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
++	int ret;
+ 
+ 	/*
+ 	 * for eDP, host cotroller, HPD block and PHY are enabled here
+@@ -1362,7 +1408,12 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
+ 	msm_dp_display_host_init(dp);
+ 	if (dp->msm_dp_display.is_edp) {
+ 		msm_dp_aux_hpd_enable(dp->aux);
+-		msm_dp_display_host_phy_init(dp);
++		ret = msm_dp_display_host_phy_init(dp);
++		if (ret < 0) {
++			msm_dp_aux_hpd_disable(dp->aux);
++			msm_dp_display_host_deinit(dp);
++			return ret;
++		}
+ 	}
+ 
+ 	enable_irq(dp->irq);
+@@ -1490,37 +1541,62 @@ void msm_dp_display_atomic_pre_enable(struct msm_dp *msm_dp_display,
+ void msm_dp_display_atomic_enable(struct msm_dp *msm_dp_display,
+ 				  struct drm_atomic_commit *state)
+ {
+-	int rc = 0;
++	int rc;
+ 	struct msm_dp_display_private *dp;
+ 
+ 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+ 
+-	if (msm_dp_display->is_edp)
+-		msm_dp_hpd_plug_handle(dp);
++	if (msm_dp_display->is_edp) {
++		rc = msm_dp_hpd_plug_handle(dp);
++		if (rc) {
++			DRM_ERROR("eDP discovery failed, rc=%d\n", rc);
++			goto err_unplug;
++		}
++	}
+ 
+ 	rc = pm_runtime_resume_and_get(&msm_dp_display->pdev->dev);
+ 	if (rc) {
+-		DRM_ERROR("failed to pm_runtime_resume\n");
+-		return;
++		DRM_ERROR("DP runtime resume failed, rc=%d\n", rc);
++		goto err_unplug;
+ 	}
+ 
+-	guard(mutex)(&dp->plugged_lock);
++	mutex_lock(&dp->plugged_lock);
++	if (dp->prepared) {
++		mutex_unlock(&dp->plugged_lock);
++		pm_runtime_put_sync(&msm_dp_display->pdev->dev);
++		return;
++	}
+ 
+ 	rc = msm_dp_display_prepare_link(dp);
+ 	if (rc) {
+ 		DRM_ERROR("DP display prepare failed, rc=%d\n", rc);
+-		return;
++		goto err;
+ 	}
+ 
+ 	rc = msm_dp_display_enable(dp, dp->panel);
+-	if (rc)
++	if (rc) {
+ 		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
++		goto err;
++	}
+ 
+ 	rc = msm_dp_display_post_enable(msm_dp_display);
+ 	if (rc) {
+ 		DRM_ERROR("DP display post enable failed, rc=%d\n", rc);
+ 		msm_dp_display_disable(dp, dp->panel);
++		goto err;
+ 	}
++
++	mutex_unlock(&dp->plugged_lock);
++	return;
++
++err:
++	if (dp->prepared)
++		msm_dp_display_teardown_link_locked(dp);
++	mutex_unlock(&dp->plugged_lock);
++	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
++err_unplug:
++	if (msm_dp_display->is_edp)
++		msm_dp_hpd_unplug_handle(dp);
+ }
+ 
+ void msm_dp_display_atomic_disable(struct msm_dp *dp)
+@@ -1548,27 +1624,6 @@ void msm_dp_display_atomic_disable(struct msm_dp *dp)
+ 	msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
+ }
+ 
+-static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
+-{
+-	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+-
+-	lockdep_assert_held(&dp->plugged_lock);
+-
+-	/* dongle is still connected but sinks are disconnected */
+-	if (dp->link->sink_count == 0)
+-		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, true);
+-
+-	msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
+-
+-	if (dp->link->sink_count == 0)
+-		/* re-init the PHY so that we can listen to Dongle disconnect */
+-		msm_dp_ctrl_reinit_phy(dp->ctrl);
+-	else
+-		msm_dp_display_host_phy_exit(dp);
+-
+-	msm_dp_display->power_on = false;
+-}
+-
+ void msm_dp_display_atomic_post_disable(struct msm_dp *dp)
+ {
+ 	struct msm_dp_display_private *msm_dp_display;
+@@ -1581,8 +1636,11 @@ void msm_dp_display_atomic_post_disable(struct msm_dp *dp)
+ 	msm_dp_display_audio_notify_disable(msm_dp_display);
+ 
+ 	scoped_guard(mutex, &msm_dp_display->plugged_lock) {
++		if (!msm_dp_display->prepared)
++			return;
++
+ 		msm_dp_display_disable(msm_dp_display, msm_dp_display->panel);
+-		msm_dp_display_unprepare(msm_dp_display);
++		msm_dp_display_teardown_link_locked(msm_dp_display);
+ 	}
+ 
+ 	pm_runtime_put_sync(&dp->pdev->dev);
+-- 
+2.56.1
+

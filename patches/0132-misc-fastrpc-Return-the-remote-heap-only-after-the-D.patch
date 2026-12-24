@@ -1,0 +1,269 @@
+From c5111735c6c2bc4990a77b08fc9e68f59af90002 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lo=C3=AFc=20Minier?= <loic.minier@oss.qualcomm.com>
+Date: Wed, 16 Dec 2026 21:53:38 +0100
+Subject: [PATCH 132/337] misc: fastrpc: Return the remote heap only after the
+ DSP has shut down
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+fastrpc_rpmsg_remove() runs from rproc_stop_subdevices(), before the
+remote processor is powered off, and returns the Audio PD remote heap to
+HLOS at that point: it assigns the heap back from the DSP VMs, or, since
+commit 5bdab8e3f765 ("misc: fastrpc: map ADSP remote heap into remoteproc
+IOMMU domain"), unmaps it from the remoteproc IOMMU domain. The DSP may
+still be using the heap then.
+
+As for the in-flight contexts, record the heap when the channel is
+removed, and return it on QCOM_SSR_AFTER_SHUTDOWN, or at module exit.
+
+The heap is a fixed reserved memory region, which every probe of the
+channel assigns or maps for the DSP. When a channel is probed while the
+heap of the previous channel of that remote processor was not returned
+yet, the processor was not shut down in between: the channel was unbound
+and bound again, or there is no SSR notifier. Keep the heap assigned or
+mapped as it is then, rather than assigning or mapping it a second time,
+which would fail.
+
+For the same reason, the probe error paths after the heap was set up
+defer its return too. A failure to set it up still returns it right
+away, as before.
+
+No failure was seen from the early return on a Glymur CRD, but an access
+to the heap by the stopping DSP would fault.
+
+Fixes: 9e47ad9c562e ("misc: fastrpc: Allocate entire reserved memory for Audio PD in probe")
+Fixes: 5bdab8e3f765 ("misc: fastrpc: map ADSP remote heap into remoteproc IOMMU domain")
+Signed-off-by: Loïc Minier <loic.minier@oss.qualcomm.com>
+---
+ drivers/misc/fastrpc.c | 139 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 124 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index a711a30dbb84..9dda0b0324b0 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -389,10 +389,11 @@ struct fastrpc_user {
+ 
+ /*
+  * A channel is removed from rproc_stop_subdevices(), before the remote
+- * processor is powered off, and the DSP may still access the buffers of the
+- * invocations it was handling. The DSP-response reference of these contexts,
+- * which frees and unmaps their buffers, is therefore only dropped once the
+- * remote processor is down, on QCOM_SSR_AFTER_SHUTDOWN.
++ * processor is powered off, and the DSP may still access its remote heap and
++ * the buffers of the invocations it was handling. The DSP-response reference
++ * of these contexts, which frees and unmaps their buffers, is therefore only
++ * dropped once the remote processor is down, on QCOM_SSR_AFTER_SHUTDOWN, and
++ * the remote heap only returned to HLOS then.
+  *
+  * There is one instance per remote processor, named after its SSR name and
+  * kept for as long as the module is loaded, as that event comes after the
+@@ -406,6 +407,16 @@ struct fastrpc_ssr {
+ 	/* Protects ctxs */
+ 	spinlock_t lock;
+ 	struct list_head ctxs;
++	/* Protects the heap_* fields */
++	struct mutex heap_lock;
++	/* Remote heap of a removed channel, not returned to HLOS yet */
++	bool heap_pending;
++	bool heap_use_iommu_map;
++	phys_addr_t heap_addr;
++	u64 heap_size;
++	struct device *heap_rproc_dev;
++	int heap_vmcount;
++	struct qcom_scm_vmperm heap_vmperms[FASTRPC_MAX_VMIDS];
+ };
+ 
+ static LIST_HEAD(fastrpc_ssr_list);
+@@ -2861,6 +2872,91 @@ static void fastrpc_remote_heap_release(struct fastrpc_channel_ctx *cctx,
+ 	put_device(rproc_dev);
+ }
+ 
++/* Return the heap of a removed channel, once the remote processor is down */
++static void fastrpc_ssr_release_heap(struct fastrpc_ssr *ssr)
++{
++	guard(mutex)(&ssr->heap_lock);
++
++	if (!ssr->heap_pending)
++		return;
++
++	fastrpc_remote_heap_return(ssr->name, ssr->heap_use_iommu_map,
++				   ssr->heap_rproc_dev, ssr->heap_addr,
++				   ssr->heap_size, ssr->heap_vmperms,
++				   ssr->heap_vmcount);
++	put_device(ssr->heap_rproc_dev);
++	ssr->heap_rproc_dev = NULL;
++	ssr->heap_pending = false;
++}
++
++/*
++ * On channel removal: leave the remote heap to the remote processor, which
++ * may still be using it, until fastrpc_ssr_release_heap() runs after its
++ * shutdown.
++ */
++static void fastrpc_remote_heap_release_after_shutdown(struct fastrpc_channel_ctx *cctx,
++						       struct rpmsg_device *rpdev)
++{
++	struct fastrpc_ssr *ssr = cctx->ssr;
++	struct device *rproc_dev = NULL;
++
++	if (!cctx->remote_heap_size || !cctx->remote_heap_acquired ||
++	    (!cctx->use_iommu_map && !cctx->vmcount))
++		return;
++
++	if (cctx->use_iommu_map) {
++		rproc_dev = fastrpc_get_rproc_dev(&rpdev->dev);
++		if (!rproc_dev) {
++			dev_warn(&rpdev->dev, "failed to find remoteproc platform device for heap unmap\n");
++			return;
++		}
++	}
++
++	guard(mutex)(&ssr->heap_lock);
++
++	cctx->remote_heap_acquired = false;
++
++	/* A release still pending is for this same heap */
++	if (ssr->heap_pending) {
++		put_device(rproc_dev);
++		return;
++	}
++
++	ssr->heap_pending = true;
++	ssr->heap_use_iommu_map = cctx->use_iommu_map;
++	ssr->heap_addr = cctx->remote_heap_addr;
++	ssr->heap_size = cctx->remote_heap_size;
++	ssr->heap_rproc_dev = rproc_dev;
++	ssr->heap_vmcount = cctx->vmcount;
++	memcpy(ssr->heap_vmperms, cctx->vmperms, sizeof(ssr->heap_vmperms));
++}
++
++/*
++ * The heap of a previous channel of the same remote processor is still
++ * assigned to, or mapped for, it if the processor was not shut down since,
++ * e.g. when the channel was unbound and bound again: keep it as it is.
++ */
++static bool fastrpc_remote_heap_reuse(struct fastrpc_ssr *ssr,
++				      phys_addr_t addr, u64 size)
++{
++	guard(mutex)(&ssr->heap_lock);
++
++	if (!ssr->heap_pending)
++		return false;
++
++	if (ssr->heap_addr != addr || ssr->heap_size != size) {
++		pr_warn("fastrpc: %s: remote heap changed while still in use\n",
++			ssr->name);
++		return false;
++	}
++
++	put_device(ssr->heap_rproc_dev);
++	ssr->heap_rproc_dev = NULL;
++	ssr->heap_pending = false;
++
++	return true;
++}
++
+ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
+ 				     struct device *rdev, u32 domain_id)
+ {
+@@ -2896,6 +2992,13 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
+ 		if (rproc_node)
+ 			cctx->use_iommu_map = of_property_present(rproc_node, "iommus");
+ 
++		if (fastrpc_remote_heap_reuse(cctx->ssr, res.start,
++					      resource_size(&res))) {
++			cctx->remote_heap_acquired = true;
++			of_node_put(rproc_node);
++			return 0;
++		}
++
+ 		if (cctx->use_iommu_map) {
+ 			err = fastrpc_remote_heap_map(rdev, rproc_node, res.start,
+ 						      resource_size(&res));
+@@ -2950,8 +3053,10 @@ static int fastrpc_ssr_notify(struct notifier_block *nb, unsigned long event,
+ {
+ 	struct fastrpc_ssr *ssr = container_of(nb, struct fastrpc_ssr, nb);
+ 
+-	if (event == QCOM_SSR_AFTER_SHUTDOWN)
++	if (event == QCOM_SSR_AFTER_SHUTDOWN) {
+ 		fastrpc_ssr_release(ssr);
++		fastrpc_ssr_release_heap(ssr);
++	}
+ 
+ 	return NOTIFY_OK;
+ }
+@@ -2986,12 +3091,13 @@ static struct fastrpc_ssr *fastrpc_ssr_get(struct rpmsg_device *rpdev,
+ 	}
+ 	spin_lock_init(&ssr->lock);
+ 	INIT_LIST_HEAD(&ssr->ctxs);
++	mutex_init(&ssr->heap_lock);
+ 	ssr->nb.notifier_call = fastrpc_ssr_notify;
+ 
+ 	/*
+-	 * Without a notifier, the references are dropped at module exit: for
+-	 * the in-flight contexts of a channel, a leak is better than freeing
+-	 * memory the DSP may write to.
++	 * Without a notifier, the references are dropped and the heap returned
++	 * at module exit: for the in-flight contexts of a channel, a leak is
++	 * better than freeing memory the DSP may write to.
+ 	 */
+ 	notifier = ssr_name ? qcom_register_ssr_notifier(ssr->name, &ssr->nb) :
+ 			      ERR_PTR(-ENODEV);
+@@ -3015,7 +3121,9 @@ static void fastrpc_ssr_destroy_all(void)
+ 		if (ssr->notifier)
+ 			qcom_unregister_ssr_notifier(ssr->notifier, &ssr->nb);
+ 		fastrpc_ssr_release(ssr);
++		fastrpc_ssr_release_heap(ssr);
+ 		list_del(&ssr->node);
++		mutex_destroy(&ssr->heap_lock);
+ 		kfree_const(ssr->name);
+ 		kfree(ssr);
+ 	}
+@@ -3112,6 +3220,12 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 		}
+ 	}
+ 
++	data->ssr = fastrpc_ssr_get(rpdev, domain);
++	if (!data->ssr) {
++		kfree(data);
++		return -ENOMEM;
++	}
++
+ 	err = fastrpc_init_reserved_mem(data, rdev, domain_id);
+ 	if (err)
+ 		goto err_free_data;
+@@ -3133,11 +3247,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	idr_init(&data->ctx_idr);
+ 	data->domain_id = domain_id;
+ 	data->rpdev = rpdev;
+-	data->ssr = fastrpc_ssr_get(rpdev, domain);
+-	if (!data->ssr) {
+-		err = -ENOMEM;
+-		goto err_free_data;
+-	}
+ 	dev_set_drvdata(&rpdev->dev, data);
+ 
+ 	err = fastrpc_cb_devices_create(rpdev);
+@@ -3211,7 +3320,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ err_cb_init:
+ 	fastrpc_cb_sessions_invalidate(data);
+-	fastrpc_remote_heap_release(data, rpdev);
++	fastrpc_remote_heap_release_after_shutdown(data, rpdev);
+ 	dev_set_drvdata(rdev, NULL);
+ 	rdev->dma_mask = old_dma_mask;
+ 	rdev->coherent_dma_mask = old_coherent_dma_mask;
+@@ -3245,7 +3354,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
+ 	mutex_unlock(&cctx->send_lock);
+ 
+-	fastrpc_remote_heap_release(cctx, rpdev);
++	fastrpc_remote_heap_release_after_shutdown(cctx, rpdev);
+ 
+ 	fastrpc_cb_sessions_invalidate(cctx);
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,90 @@
+From 249cc9e9e530e386aa805fbc2f2fc364034f4386 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 11 Dec 2026 23:57:13 +0100
+Subject: [PATCH 124/337] misc: fastrpc: Track DSP-response reference ownership
+
+---
+ drivers/misc/fastrpc.c | 33 ++++++++++++++++++++++++++-------
+ 1 file changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index f3ac90b851cc..ec144aba9f85 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -283,8 +283,8 @@ struct fastrpc_invoke_ctx {
+ 	bool is_work_done;
+ 	/* process updates poll memory instead of glink response */
+ 	bool is_polled;
+-	/* set once put_work is queued; atomic as it's set from IRQ context */
+-	atomic_t put_work_scheduled;
++	/* Outstanding reference for the DSP response, claimed exactly once. */
++	atomic_t dsp_ref_pending;
+ 	struct kref refcount;
+ 	struct list_head node; /* list of ctxs */
+ 	struct completion work;
+@@ -667,12 +667,18 @@ static void fastrpc_context_put_wq(struct work_struct *work)
+ }
+ 
+ /*
+- * Schedules put_work at most once per ctx. Must stay lock-free: it runs from
+- * the glink rx hard-IRQ and from fastrpc_notify_users() with fl->lock held.
++ * Claim the outstanding DSP reference, if any. A context on the pending
++ * list may not have been sent yet, or its response may already be handled.
+  */
++static bool fastrpc_context_claim_dsp_ref(struct fastrpc_invoke_ctx *ctx)
++{
++	return atomic_xchg(&ctx->dsp_ref_pending, 0);
++}
++
++/* Must stay lock-free for the response and channel removal paths. */
+ static void fastrpc_context_schedule_put_work(struct fastrpc_invoke_ctx *ctx)
+ {
+-	if (!atomic_xchg(&ctx->put_work_scheduled, 1))
++	if (fastrpc_context_claim_dsp_ref(ctx))
+ 		schedule_work(&ctx->put_work);
+ }
+ 
+@@ -815,6 +821,7 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
+ 	ctx->cctx = cctx;
+ 	init_completion(&ctx->work);
+ 	INIT_WORK(&ctx->put_work, fastrpc_context_put_wq);
++	atomic_set(&ctx->dsp_ref_pending, 0);
+ 	kref_init(&ctx->refcount);
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
+@@ -1365,6 +1372,8 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	struct fastrpc_channel_ctx *cctx;
+ 	struct fastrpc_user *fl = ctx->fl;
+ 	struct fastrpc_msg *msg = &ctx->msg;
++	struct rpmsg_device *rpdev;
++	unsigned long flags;
+ 	int ret;
+ 
+ 	cctx = fl->cctx;
+@@ -1379,11 +1388,21 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	msg->sc = ctx->sc;
+ 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
+ 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
++
++	/* Publish the DSP reference atomically with respect to channel removal. */
++	spin_lock_irqsave(&cctx->lock, flags);
++	rpdev = cctx->rpdev;
++	if (!rpdev) {
++		spin_unlock_irqrestore(&cctx->lock, flags);
++		return -EPIPE;
++	}
+ 	fastrpc_context_get(ctx);
++	atomic_set(&ctx->dsp_ref_pending, 1);
++	spin_unlock_irqrestore(&cctx->lock, flags);
+ 
+-	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
++	ret = rpmsg_send(rpdev->ept, (void *)msg, sizeof(*msg));
+ 
+-	if (ret)
++	if (ret && fastrpc_context_claim_dsp_ref(ctx))
+ 		fastrpc_context_put(ctx);
+ 
+ 	return ret;
+-- 
+2.56.1
+

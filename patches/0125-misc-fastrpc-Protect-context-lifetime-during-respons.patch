@@ -1,0 +1,62 @@
+From 5ba836cff458edb990cfe20584946b34d0cc9a62 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 11 Dec 2026 23:58:42 +0100
+Subject: [PATCH 125/337] misc: fastrpc: Protect context lifetime during
+ response lookup
+
+---
+ drivers/misc/fastrpc.c | 22 ++++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index ec144aba9f85..ae4ffd5412ed 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -3101,9 +3101,8 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	ctx = idr_find(&cctx->ctx_idr, ctxid);
+-	spin_unlock_irqrestore(&cctx->lock, flags);
+-
+ 	if (!ctx) {
++		spin_unlock_irqrestore(&cctx->lock, flags);
+ 		dev_err(&rpdev->dev, "No context ID matches response\n");
+ 		return -ENOENT;
+ 	}
+@@ -3122,6 +3121,17 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 			"Stale glink response ctx 0x%llx (expected seq 0x%llx), dropping\n",
+ 			rsp->ctx,
+ 			FIELD_GET(FASTRPC_CTXID_SEQ_MASK, ctx->ctxid));
++		spin_unlock_irqrestore(&cctx->lock, flags);
++		return 0;
++	}
++
++	/*
++	 * The IDR lock protects the lookup against context destruction.
++	 * Claim the DSP reference before publishing completion. A response
++	 * without that reference is late, duplicate or already handled.
++	 */
++	if (!fastrpc_context_claim_dsp_ref(ctx)) {
++		spin_unlock_irqrestore(&cctx->lock, flags);
+ 		return 0;
+ 	}
+ 
+@@ -3130,11 +3140,11 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 	complete(&ctx->work);
+ 
+ 	/*
+-	 * Can't free the DMA buffer in interrupt context; defer to a
+-	 * worker. Guarded: notify_users()/device_release() may also be
+-	 * racing to schedule this for the same ctx.
++	 * Transfer the claimed reference to the worker. The last put may
++	 * free DMA buffers, so it must not run in interrupt context.
+ 	 */
+-	fastrpc_context_schedule_put_work(ctx);
++	schedule_work(&ctx->put_work);
++	spin_unlock_irqrestore(&cctx->lock, flags);
+ 
+ 	return 0;
+ }
+-- 
+2.56.1
+

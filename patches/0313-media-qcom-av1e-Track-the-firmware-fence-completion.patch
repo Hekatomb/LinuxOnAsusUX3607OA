@@ -1,0 +1,449 @@
+From e730777008b0c5bfe126783aa1f91df0c35bf2de Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:16:05 +0530
+Subject: [PATCH 313/337] media: qcom: av1e: Track the firmware fence
+ completion
+
+After SysInit every command is sent to the firmware as a DMA submission:
+a START_ACTIVE_FENCE packet, the session packets, then a
+CLOSE_ACTIVE_FENCE packet and the doorbell. Once the firmware has
+consumed the submission it writes the fence and sync ids to a sync
+buffer and raises the interrupt requested by the close fence.
+
+Place the sync buffer after the SFR in the HFI allocation, add the
+start and close fence packets, and read the completed fence in the IRQ
+thread on a command done interrupt. Waiters on fence_wq are woken
+whenever the completed fence moves.
+
+The submission path that sends the fences and waits on them comes with
+the encode sessions in a following patch.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/av1e/av1e_core.c  |  4 ++
+ drivers/media/platform/qcom/av1e/av1e_core.h  | 12 ++++
+ .../platform/qcom/av1e/av1e_hfi_command.c     | 37 ++++++++++
+ .../platform/qcom/av1e/av1e_hfi_command.h     |  2 +
+ .../platform/qcom/av1e/av1e_hfi_defines.h     | 30 ++++++++
+ .../platform/qcom/av1e/av1e_hfi_packet.c      | 68 +++++++++++++++++++
+ .../platform/qcom/av1e/av1e_hfi_packet.h      |  4 ++
+ .../media/platform/qcom/av1e/av1e_hfi_queue.c |  9 ++-
+ .../platform/qcom/av1e/av1e_hfi_response.c    |  4 ++
+ drivers/media/platform/qcom/av1e/av1e_probe.c |  1 +
+ .../media/platform/qcom/av1e/av1e_session.c   | 27 ++++++++
+ .../media/platform/qcom/av1e/av1e_session.h   |  4 ++
+ 12 files changed, 201 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.c b/drivers/media/platform/qcom/av1e/av1e_core.c
+index 7cb181c5ca4f..c26244a71e11 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.c
++++ b/drivers/media/platform/qcom/av1e/av1e_core.c
+@@ -176,6 +176,10 @@ int av1e_core_init(struct av1e_core *core)
+ 
+ 	core->hwl_state = AV1E_HWL_STATE_UNINIT;
+ 	core->irq_events = 0;
++	/* The sync buffer is zeroed by av1e_hfi_queues_init(), fences restart */
++	core->last_fence_id = 0;
++	WRITE_ONCE(core->completed_fence_id, 0);
++	core->curr_sync_id = 0;
+ 
+ 	ret = av1e_core_hwl_start(core, fw);
+ 	if (ret)
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+index 8ae9748de25f..f868cd3ca57d 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.h
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -9,6 +9,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/mutex.h>
+ #include <linux/reset.h>
++#include <linux/wait.h>
+ #include <media/v4l2-device.h>
+ 
+ #include "av1e_hfi_defines.h"
+@@ -67,6 +68,7 @@ struct av1e_hfi_queue_info {
+ 	u32 sfr_buffer_size;
+ 	u32 max_pkt_size_per_cmd;
+ 	u32 max_dma_queue_entries;
++	u32 sync_buffer_size;
+ };
+ 
+ /*
+@@ -84,6 +86,7 @@ struct av1e_hfi_data {
+ 	size_t alloc_size;
+ 	struct av1e_iface_q_info queue[AV1E_IFACEQ_NUMQ];
+ 	struct av1e_hfi_buf sfr_buffer;
++	struct av1e_hfi_buf sync_buffer;
+ 	u8 *cmd_scratch;
+ 	u8 *msg_scratch;
+ 	u32 curr_header_id;
+@@ -175,6 +178,11 @@ struct av1e_soc_data {
+  * @hwl_state: SysInit progress.
+  * @irq_events: AV1E_IRQ_EVT_* bits set by the hard IRQ handler and consumed
+  *	by the IRQ thread.
++ * @last_fence_id: last fence handed to the FW, under @lock.
++ * @completed_fence_id: last fence the FW wrote to the
++ *	sync buffer. Written by the IRQ thread.
++ * @curr_sync_id: sync table index of the last submission, under @lock.
++ * @fence_wq: woken whenever @completed_fence_id moves.
+  */
+ struct av1e_core {
+ 	struct device *dev;
+@@ -205,6 +213,10 @@ struct av1e_core {
+ 	struct av1e_codec_caps caps;
+ 	struct av1e_vpu_info vpu_info;
+ 	unsigned long irq_events;
++	u32 last_fence_id;
++	u32 completed_fence_id;
++	u32 curr_sync_id;
++	wait_queue_head_t fence_wq;
+ };
+ 
+ int av1e_core_init(struct av1e_core *core);
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_command.c b/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
+index a02f3b7d000d..0bb23620dfc9 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_command.c
+@@ -69,3 +69,40 @@ int av1e_hfi_send_sys_init(struct av1e_core *core)
+ 
+ 	return 0;
+ }
++
++int av1e_hfi_send_start_fence(struct av1e_core *core, u32 fence_id)
++{
++	struct av1e_hfi_data *hfi = &core->hfi;
++	int ret;
++
++	lockdep_assert_held(&core->lock);
++
++	ret = av1e_hfi_build_start_fence(hfi, hfi->cmd_scratch, AV1E_HFI_SCRATCH_SIZE, fence_id);
++	if (!ret)
++		ret = av1e_hfi_cmdq_write(core, hfi->cmd_scratch);
++	if (ret)
++		dev_err(core->dev, "send start fence %u failed %d\n", fence_id, ret);
++
++	return ret;
++}
++
++/*
++ * End of a submission. The caller rings the doorbell once the close fence is
++ * queued.
++ */
++int av1e_hfi_send_close_fence(struct av1e_core *core, u32 fence_id, u32 sync_id, u32 sync_flags)
++{
++	struct av1e_hfi_data *hfi = &core->hfi;
++	int ret;
++
++	lockdep_assert_held(&core->lock);
++
++	ret = av1e_hfi_build_close_fence(hfi, hfi->cmd_scratch, AV1E_HFI_SCRATCH_SIZE, fence_id,
++					 sync_id, sync_flags);
++	if (!ret)
++		ret = av1e_hfi_cmdq_write(core, hfi->cmd_scratch);
++	if (ret)
++		dev_err(core->dev, "send close fence %u failed %d\n", fence_id, ret);
++
++	return ret;
++}
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_command.h b/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
+index 79953a1dd904..54604227ddbd 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_command.h
+@@ -11,6 +11,8 @@
+ struct av1e_core;
+ 
+ int av1e_hfi_send_cmd_prop(struct av1e_core *core, u32 cmd_prop, u32 payload, u32 sess_id);
++int av1e_hfi_send_start_fence(struct av1e_core *core, u32 fence_id);
++int av1e_hfi_send_close_fence(struct av1e_core *core, u32 fence_id, u32 sync_id, u32 sync_flags);
+ int av1e_hfi_send_sys_init(struct av1e_core *core);
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+index ecff92ab3785..1547a1a21e2b 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+@@ -80,6 +80,14 @@
+ #define HFI_PROP_CODEC_CAPS				0x06000003
+ #define HFI_PROP_CODEC_CAPS_RESP_PAYLOAD_SIZE		15
+ 
++#define HFI_CMD_START_ACTIVE_FENCE			0x02000010
++#define HFI_CMD_CLOSE_ACTIVE_FENCE			0x02000011
++
++/* HFI_SYNC_BUFFER_* (u32 index into the sync buffer) */
++#define HFI_SYNC_BUFFER_COMPLETED_FENCE_ID		0
++#define HFI_SYNC_BUFFER_ACTIVE_FENCE_ID			1
++#define HFI_SYNC_BUFFER_COMPLETED_SYNC_ID		2
++
+ /* struct hfi_header */
+ struct av1e_hfi_header {
+ 	u32 size;
+@@ -100,6 +108,24 @@ struct av1e_hfi_packet {
+ 	u32 reserved[2];
+ };
+ 
++/* HFI_CMD_START_ACTIVE_FENCE_PACKET */
++struct av1e_hfi_cmd_start_active_fence {
++	u32 size;
++	u32 fence_id;
++	u32 sync_buffer;
++	u32 reserved[5];
++};
++
++/* HFI_CMD_CLOSE_ACTIVE_FENCE_PACKET */
++struct av1e_hfi_cmd_close_active_fence {
++	u32 size;
++	u32 fence_id;
++	u32 sync_buffer;
++	u32 sync_id;
++	u32 sync_flags;
++	u32 reserved[3];
++};
++
+ /*
+  * A single-packet HFI message: header, packet, then the payload.
+  */
+@@ -108,6 +134,8 @@ struct av1e_hfi_pkt {
+ 	struct av1e_hfi_packet packet;
+ 	union {
+ 		u32 payload[16];
++		struct av1e_hfi_cmd_start_active_fence start_fence;
++		struct av1e_hfi_cmd_close_active_fence close_fence;
+ 	};
+ };
+ 
+@@ -123,6 +151,8 @@ struct av1e_hfi_pkt {
+ 
+ #define AV1E_HFI_MAX_PKT_SIZE_PER_CMD			0x4000
+ 
++#define AV1E_HFI_SYNC_BUFFER_SIZE			4096
++
+ /* Queue table header */
+ struct av1e_hfi_queue_table_header {
+ 	u32 qtable_version;
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+index e7013f821038..540c8ef16f90 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+@@ -96,6 +96,74 @@ int av1e_hfi_build_cmd_prop(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_
+ 					 &hfi->curr_packet_id);
+ }
+ 
++/*
++ * Opens a DMA submission. Fence packets carry session id 0.
++ */
++int av1e_hfi_build_start_fence(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
++			       u32 fence_id)
++{
++	struct av1e_hfi_pkt *pkt = (struct av1e_hfi_pkt *)scratch;
++	u32 pkt_size = AV1E_HFI_HEADER_SIZE + AV1E_HFI_PACKET_SIZE +
++		       sizeof(struct av1e_hfi_cmd_start_active_fence);
++	int ret;
++
++	if (!scratch || scratch_size < pkt_size)
++		return -EINVAL;
++
++	ret = av1e_hfi_build_pkt_header(&pkt->header, pkt_size, 0, &hfi->curr_header_id, 1);
++	if (ret)
++		return ret;
++
++	ret = av1e_hfi_build_pkt_packet(&pkt->packet, pkt_size - AV1E_HFI_HEADER_SIZE,
++					HFI_CMD_START_ACTIVE_FENCE, HFI_HOST_FLAGS_NONE,
++					HFI_PAYLOAD_STRUCTURE, &hfi->curr_packet_id);
++	if (ret)
++		return ret;
++
++	memset(&pkt->start_fence, 0, sizeof(pkt->start_fence));
++	pkt->start_fence.size = sizeof(pkt->start_fence);
++	pkt->start_fence.fence_id = fence_id;
++	pkt->start_fence.sync_buffer = hfi->sync_buffer.engine_addr;
++
++	return 0;
++}
++
++/*
++ * Closes a DMA submission. This is the only packet of a submission that asks
++ * for the host interrupt, the FW writes fence_id and sync_id to the sync
++ * buffer when everything up to here has been consumed.
++ */
++int av1e_hfi_build_close_fence(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
++			       u32 fence_id, u32 sync_id, u32 sync_flags)
++{
++	struct av1e_hfi_pkt *pkt = (struct av1e_hfi_pkt *)scratch;
++	u32 pkt_size = AV1E_HFI_HEADER_SIZE + AV1E_HFI_PACKET_SIZE +
++		       sizeof(struct av1e_hfi_cmd_close_active_fence);
++	int ret;
++
++	if (!scratch || scratch_size < pkt_size)
++		return -EINVAL;
++
++	ret = av1e_hfi_build_pkt_header(&pkt->header, pkt_size, 0, &hfi->curr_header_id, 1);
++	if (ret)
++		return ret;
++
++	ret = av1e_hfi_build_pkt_packet(&pkt->packet, pkt_size - AV1E_HFI_HEADER_SIZE,
++					HFI_CMD_CLOSE_ACTIVE_FENCE, HFI_HOST_FLAGS_INTR_REQUIRED,
++					HFI_PAYLOAD_STRUCTURE, &hfi->curr_packet_id);
++	if (ret)
++		return ret;
++
++	memset(&pkt->close_fence, 0, sizeof(pkt->close_fence));
++	pkt->close_fence.size = sizeof(pkt->close_fence);
++	pkt->close_fence.fence_id = fence_id;
++	pkt->close_fence.sync_buffer = hfi->sync_buffer.engine_addr;
++	pkt->close_fence.sync_id = sync_id;
++	pkt->close_fence.sync_flags = sync_flags;
++
++	return 0;
++}
++
+ /*
+  * Checks shared by the SysInit responses: no session, at least min_size and
+  * at most the bytes read from the MsgQ, then the firmware flags, which are
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.h b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.h
+index de925b80646f..f835e9f097ad 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.h
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.h
+@@ -16,6 +16,10 @@ struct av1e_intf_ver;
+ 
+ int av1e_hfi_build_cmd_prop(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
+ 			    u32 cmd_prop, u32 payload, u32 sess_id);
++int av1e_hfi_build_start_fence(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
++			       u32 fence_id);
++int av1e_hfi_build_close_fence(struct av1e_hfi_data *hfi, u8 *scratch, u32 scratch_size,
++			       u32 fence_id, u32 sync_id, u32 sync_flags);
+ int av1e_hfi_process_cmd_init_resp(struct av1e_core *core, struct av1e_hfi_pkt *pkt,
+ 				   u32 read_len);
+ int av1e_hfi_process_prop_intf_ver_resp(struct av1e_core *core, struct av1e_hfi_pkt *pkt,
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
+index 72cd42c03e94..5f9c7df3ff3f 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
+@@ -18,6 +18,8 @@
+  *   +--------------------+ alloc_daddr + sfr_offset
+  *   | SFR                |  sfr_buffer_size
+  *   +--------------------+
++ *   | sync buffer        |  sync_buffer_size
++ *   +--------------------+
+  *
+  * Read/write indexes are byte offsets from the start of each queue.
+  */
+@@ -200,8 +202,9 @@ int av1e_hfi_queues_allocate(struct av1e_core *core)
+ 	qinfo->sfr_offset = qinfo->qtable_size +
+ 			    qinfo->max_pkt_size_per_cmd * qinfo->max_dma_queue_entries *
+ 			    qinfo->num_queues;
++	qinfo->sync_buffer_size = AV1E_HFI_SYNC_BUFFER_SIZE;
+ 
+-	hfi->alloc_size = qinfo->sfr_offset + qinfo->sfr_buffer_size;
++	hfi->alloc_size = qinfo->sfr_offset + qinfo->sfr_buffer_size + qinfo->sync_buffer_size;
+ 
+ 	/*
+ 	 * The firmware is given the queue table and SFR addresses through
+@@ -263,6 +266,10 @@ void av1e_hfi_queues_init(struct av1e_core *core)
+ 	hfi->sfr_buffer.kva = hfi->alloc_kva + qinfo->sfr_offset;
+ 	*(u32 *)hfi->sfr_buffer.kva = qinfo->sfr_buffer_size;
+ 
++	hfi->sync_buffer.engine_addr = hfi->sfr_buffer.engine_addr + hfi->sfr_buffer.buffer_size;
++	hfi->sync_buffer.buffer_size = qinfo->sync_buffer_size;
++	hfi->sync_buffer.kva = hfi->sfr_buffer.kva + hfi->sfr_buffer.buffer_size;
++
+ 	hfi->curr_header_id = 0;
+ 	hfi->curr_packet_id = 0;
+ 
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_response.c b/drivers/media/platform/qcom/av1e/av1e_hfi_response.c
+index da90d265dab5..c4f0ccf1993a 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_response.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_response.c
+@@ -20,6 +20,7 @@
+ #include "av1e_hfi_packet.h"
+ #include "av1e_hfi_queue.h"
+ #include "av1e_hfi_response.h"
++#include "av1e_session.h"
+ #include "av1e_vpu_common.h"
+ 
+ /* MsgQ poll during SysInit */
+@@ -151,5 +152,8 @@ irqreturn_t av1e_hfi_isr_handler(int irq, void *data)
+ 	if (test_and_clear_bit(AV1E_IRQ_EVT_EXCEPTION, &core->irq_events))
+ 		av1e_vpu_handle_sfr(core);
+ 
++	if (test_and_clear_bit(AV1E_IRQ_EVT_CMD_DONE, &core->irq_events))
++		av1e_session_process_fence(core);
++
+ 	return IRQ_HANDLED;
+ }
+diff --git a/drivers/media/platform/qcom/av1e/av1e_probe.c b/drivers/media/platform/qcom/av1e/av1e_probe.c
+index 1e7da822679f..cdde5e1f03a5 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_probe.c
++++ b/drivers/media/platform/qcom/av1e/av1e_probe.c
+@@ -237,6 +237,7 @@ static int av1e_probe(struct platform_device *pdev)
+ 
+ 	core->state = AV1E_CORE_DEINIT;
+ 	mutex_init(&core->lock);
++	init_waitqueue_head(&core->fence_wq);
+ 
+ 	ret = av1e_map_registers(pdev, core);
+ 	if (ret)
+diff --git a/drivers/media/platform/qcom/av1e/av1e_session.c b/drivers/media/platform/qcom/av1e/av1e_session.c
+index 6a22c11dad52..f48a4be72c2a 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_session.c
++++ b/drivers/media/platform/qcom/av1e/av1e_session.c
+@@ -13,6 +13,7 @@
+ #include <linux/align.h>
+ #include <linux/string.h>
+ 
++#include "av1e_core.h"
+ #include "av1e_session.h"
+ 
+ /* Session buffer start alignment */
+@@ -57,3 +58,29 @@ int av1e_calc_buffer_reqs(struct av1e_session_prop *p, struct av1e_res_reqs *r,
+ 
+ 	return 0;
+ }
++
++/* Fence completion: wake the submitters that wait for space or for a fence */
++void av1e_session_process_fence(struct av1e_core *core)
++{
++	u32 *sync = (u32 *)core->hfi.sync_buffer.kva;
++	u32 fence, sync_id;
++
++	if (!sync)
++		return;
++
++	/* Read the sync buffer after the FW interrupt that announced it */
++	rmb();
++	fence = READ_ONCE(sync[HFI_SYNC_BUFFER_COMPLETED_FENCE_ID]);
++	sync_id = READ_ONCE(sync[HFI_SYNC_BUFFER_COMPLETED_SYNC_ID]);
++
++	if (sync_id > core->hfi.queue_info.max_dma_queue_entries) {
++		dev_err(core->dev, "invalid sync id %u\n", sync_id);
++		return;
++	}
++
++	if (fence != READ_ONCE(core->completed_fence_id)) {
++		dev_dbg(core->dev, "fence %u sync %u completed\n", fence, sync_id);
++		WRITE_ONCE(core->completed_fence_id, fence);
++		wake_up_all(&core->fence_wq);
++	}
++}
+diff --git a/drivers/media/platform/qcom/av1e/av1e_session.h b/drivers/media/platform/qcom/av1e/av1e_session.h
+index ccd3e500ac4b..f7f733cfd5f0 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_session.h
++++ b/drivers/media/platform/qcom/av1e/av1e_session.h
+@@ -8,6 +8,8 @@
+ 
+ #include <linux/types.h>
+ 
++struct av1e_core;
++
+ /* Input buffer requirements, plane order is Y meta, Y, UV meta, UV */
+ struct av1e_res_reqs {
+ 	u32 stride[4];
+@@ -32,4 +34,6 @@ struct av1e_session {
+ int av1e_calc_buffer_reqs(struct av1e_session_prop *p, struct av1e_res_reqs *r,
+ 			  u32 *bits_size);
+ 
++void av1e_session_process_fence(struct av1e_core *core);
++
+ #endif
+-- 
+2.56.1
+

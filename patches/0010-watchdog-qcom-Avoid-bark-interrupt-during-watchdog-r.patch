@@ -1,0 +1,44 @@
+From c105a8bda62d130b3da667c5cbcf887405d9e189 Mon Sep 17 00:00:00 2001
+From: Mayank Rungta <mrungta@google.com>
+Date: Wed, 16 Dec 2026 18:23:36 +0000
+Subject: [PATCH 010/337] watchdog: qcom: Avoid bark interrupt during watchdog
+ restart
+
+qcom_wdt_restart() currently programs WDT_BARK_TIME equal to
+WDT_BITE_TIME (128ms). When using the watchdog to restart the system,
+only the hardware reset bite is desired, not a bark pretimeout
+interrupt. AI-assisted patch review (Sashiko) noted that a bark
+interrupt (especially when registered as a pseudo-NMI) could race with
+the bite if watchdog restart is invoked.
+
+Set WDT_BARK_TIME to the maximum supported timeout (wdd->max_timeout *
+wdt->rate) so the 128ms bite always expires first. This adds no
+runtime overhead and preserves normal restart behavior as a simple
+defensive safeguard.
+
+Signed-off-by: Mayank Rungta <mrungta@google.com>
+---
+ drivers/watchdog/qcom-wdt.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/watchdog/qcom-wdt.c b/drivers/watchdog/qcom-wdt.c
+index 385f41eea7c1..d14b9c489069 100644
+--- a/drivers/watchdog/qcom-wdt.c
++++ b/drivers/watchdog/qcom-wdt.c
+@@ -131,7 +131,12 @@ static int qcom_wdt_restart(struct watchdog_device *wdd, unsigned long action,
+ 
+ 	writel(0, wdt_addr(wdt, WDT_EN));
+ 	writel(1, wdt_addr(wdt, WDT_RST));
+-	writel(timeout, wdt_addr(wdt, WDT_BARK_TIME));
++	/*
++	 * We only want the watchdog bite to reset the system, not a bark
++	 * pretimeout interrupt. Set bark to the maximum supported timeout so
++	 * the 128ms bite always fires first (even if bark is an NMI).
++	 */
++	writel(wdd->max_timeout * wdt->rate, wdt_addr(wdt, WDT_BARK_TIME));
+ 	writel(timeout, wdt_addr(wdt, WDT_BITE_TIME));
+ 	writel(QCOM_WDT_ENABLE, wdt_addr(wdt, WDT_EN));
+ 
+-- 
+2.56.1
+

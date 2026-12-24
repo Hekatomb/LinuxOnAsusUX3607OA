@@ -1,0 +1,45 @@
+From d6c3d71d6a3e79c9c7a36a33ca0036e0094deee4 Mon Sep 17 00:00:00 2001
+From: Ian Rogers <irogers@google.com>
+Date: Sun, 6 Dec 2026 09:20:22 -0800
+Subject: [PATCH 127/337] misc: fastrpc: Set .owner = THIS_MODULE in
+ fastrpc_fops
+
+fastrpc_device_register() registers /dev/fastrpc-* character devices via
+misc_register() using fastrpc_fops. When userspace opens a miscdevice,
+misc_open() calls fops_get(iter->fops), which runs
+try_module_get(fops->owner) to prevent the owning module from being
+unloaded while file descriptors remain open.
+
+Because fastrpc_fops omits .owner, try_module_get(NULL) silently
+succeeds without taking a module reference. Although
+fastrpc_device_open() takes a reference on fastrpc_channel_ctx, nothing
+pins fastrpc.ko itself, so rmmod fastrpc can unbind the rpmsg driver and
+unload the module while userspace still holds open file descriptors. Any
+subsequent ioctl() or release() on those descriptors then jumps into
+unmapped module text.
+
+Set .owner = THIS_MODULE in fastrpc_fops so the core miscdevice open
+path pins the module while any /dev/fastrpc-* fd is open.
+
+Fixes: f6f9279f2bf0 ("misc: fastrpc: Add Qualcomm fastrpc basic driver model")
+Signed-off-by: Ian Rogers <irogers@google.com>
+Reviewed-by: Ekansh Gupta <ekansh.gupta@oss.qualcomm.com>
+---
+ drivers/misc/fastrpc.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 89c0d3498325..a2a69e653dab 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2492,6 +2492,7 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
+ }
+ 
+ static const struct file_operations fastrpc_fops = {
++	.owner = THIS_MODULE,
+ 	.open = fastrpc_device_open,
+ 	.release = fastrpc_device_release,
+ 	.unlocked_ioctl = fastrpc_device_ioctl,
+-- 
+2.56.1
+

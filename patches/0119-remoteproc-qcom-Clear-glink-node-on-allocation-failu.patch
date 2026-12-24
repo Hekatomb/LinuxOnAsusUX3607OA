@@ -1,0 +1,48 @@
+From 8c64f84bdf6460ddf43db0ddbe3272db6a68746e Mon Sep 17 00:00:00 2001
+From: Lee Jones <lee@kernel.org>
+Date: Thu, 10 Dec 2026 20:13:08 +0000
+Subject: [PATCH 119/337] remoteproc: qcom: Clear glink->node on allocation
+ failure
+
+When kstrdup_const() fails in qcom_add_glink_subdev(), the error path
+drops the device-node reference via of_node_put(glink->node) and returns
+before registering the GLINK subdevice, leaving glink->node non-NULL.
+During subsequent teardown, qcom_remove_glink_subdev() checks
+glink->node, calls rproc_remove_subdev() on an uninitialised list node
+resulting in a NULL pointer dereference, and drops the device-node
+reference a second time.
+
+Reset glink->node to NULL when releasing the node reference so teardown
+leaves an unregistered subdevice untouched.
+
+Fixes: 44f4911ab8e6 ("remoteproc: qcom: Fix glink->node reference leak in qcom_add_glink_subdev")
+Closes: https://sashiko.dev/#/bug/linux-eb8cc93d-8136-4bff-a5e7-3698dbe185ae
+Cc: stable@vger.kernel.org
+Signed-off-by: Lee Jones <lee@kernel.org>
+---
+ drivers/remoteproc/qcom_common.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/remoteproc/qcom_common.c b/drivers/remoteproc/qcom_common.c
+index 5294e327f158..c53190f0c537 100644
+--- a/drivers/remoteproc/qcom_common.c
++++ b/drivers/remoteproc/qcom_common.c
+@@ -255,6 +255,7 @@ void qcom_add_glink_subdev(struct rproc *rproc, struct qcom_rproc_glink *glink,
+ 	glink->ssr_name = kstrdup_const(ssr_name, GFP_KERNEL);
+ 	if (!glink->ssr_name) {
+ 		of_node_put(glink->node);
++		glink->node = NULL;
+ 		return;
+ 	}
+ 
+@@ -280,6 +281,7 @@ void qcom_remove_glink_subdev(struct rproc *rproc, struct qcom_rproc_glink *glin
+ 	rproc_remove_subdev(rproc, &glink->subdev);
+ 	kfree_const(glink->ssr_name);
+ 	of_node_put(glink->node);
++	glink->node = NULL;
+ }
+ EXPORT_SYMBOL_GPL(qcom_remove_glink_subdev);
+ 
+-- 
+2.56.1
+

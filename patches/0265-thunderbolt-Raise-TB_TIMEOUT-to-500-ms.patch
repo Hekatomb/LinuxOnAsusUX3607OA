@@ -1,0 +1,30 @@
+From 627ee40f8d4fafe69e42286982486a02e8aaf4f7 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Tue, 24 Nov 2026 21:01:40 +0100
+Subject: [PATCH 265/337] thunderbolt: Raise TB_TIMEOUT to 500 ms
+
+Routers with firmware-managed link training (e.g. Qualcomm) can take
+well over 100 ms to answer config requests while a link is coming up.
+Increase the timeout to facilitate that.
+
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+---
+ drivers/thunderbolt/tb.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/thunderbolt/tb.c b/drivers/thunderbolt/tb.c
+index 57c11ba13459..9dd27849127a 100644
+--- a/drivers/thunderbolt/tb.c
++++ b/drivers/thunderbolt/tb.c
+@@ -16,7 +16,7 @@
+ #include "tb_regs.h"
+ #include "tunnel.h"
+ 
+-#define TB_TIMEOUT		100	/* ms */
++#define TB_TIMEOUT		500	/* ms */
+ #define TB_RELEASE_BW_TIMEOUT	10000	/* ms */
+ 
+ /*
+-- 
+2.56.1
+

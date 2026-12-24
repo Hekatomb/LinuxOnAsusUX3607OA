@@ -1,0 +1,56 @@
+From 8307c21378eb57c83862931095b12e579557e790 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 4 Dec 2026 11:54:12 +0100
+Subject: [PATCH 231/337] soundwire: qcom: fix FIFO handling and skip read FIFO
+ in debugfs dump
+
+---
+ drivers/soundwire/qcom.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 37eb099efaa7..1bbe89b85bfb 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -504,7 +504,7 @@ static int swrm_wait_for_wr_fifo_avail(struct qcom_swrm_ctrl *ctrl)
+ 		usleep_range(500, 510);
+ 	} while (fifo_retry_count--);
+ 
+-	if (fifo_outstanding_cmds == ctrl->wr_fifo_depth) {
++	if (fifo_outstanding_cmds >= ctrl->wr_fifo_depth) {
+ 		dev_err_ratelimited(ctrl->dev, "%s err write overflow\n", __func__);
+ 		return -EIO;
+ 	}
+@@ -598,7 +598,8 @@ static int qcom_swrm_cmd_fifo_rd_cmd(struct qcom_swrm_ctrl *ctrl,
+ 	 * Check for outstanding cmd wrt. write fifo depth to avoid
+ 	 * overflow as read will also increase write fifo cnt.
+ 	 */
+-	swrm_wait_for_wr_fifo_avail(ctrl);
++	if (swrm_wait_for_wr_fifo_avail(ctrl))
++		return SDW_CMD_FAIL_OTHER;
+ 
+ 	/* wait for FIFO RD to complete to avoid overflow */
+ 	usleep_range(100, 105);
+@@ -624,6 +625,9 @@ static int qcom_swrm_cmd_fifo_rd_cmd(struct qcom_swrm_ctrl *ctrl,
+ 				ctrl->reg_write(ctrl,
+ 						ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_CMD],
+ 						val);
++
++				if (swrm_wait_for_rd_fifo_avail(ctrl))
++					return SDW_CMD_FAIL_OTHER;
+ 			}
+ 			retry_attempt++;
+ 		} else {
+@@ -1607,6 +1611,9 @@ static int swrm_reg_show(struct seq_file *s_file, void *data)
+ 	}
+ 
+ 	for (reg = 0; reg <= ctrl->max_reg; reg += 4) {
++		if (reg == ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_FIFO_ADDR])
++			continue;
++
+ 		ctrl->reg_read(ctrl, reg, &reg_val);
+ 		seq_printf(s_file, "0x%.3x: 0x%.2x\n", reg, reg_val);
+ 	}
+-- 
+2.56.1
+

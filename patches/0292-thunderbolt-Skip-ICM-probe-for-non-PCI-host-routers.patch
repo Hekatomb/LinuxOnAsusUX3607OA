@@ -1,0 +1,29 @@
+From cf5e85a9ae48a59d269049b3e201e12aa155224e Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 14 Dec 2026 04:12:32 +0100
+Subject: [PATCH 292/337] thunderbolt: Skip ICM probe for non-PCI host routers
+
+Only query the ACPI native connection manager policy for a PCI host
+router. The non-PCI case must skip the ICM probe.
+
+Recovered from the working tree. Earlier local commit: ee4e81396522.
+---
+ drivers/thunderbolt/nhi.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+index d4d8fdbb3827..1f58e33fd5d7 100644
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -1385,7 +1385,7 @@ static struct tb *nhi_select_cm(struct tb_nhi *nhi)
+ 	 * USB4 case is simple. If we got control of any of the
+ 	 * capabilities, we use software CM.
+ 	 */
+-	if (!tb_acpi_is_native()) {
++	if (dev_is_pci(nhi->dev) && !tb_acpi_is_native()) {
+ 		/*
+ 		 * Either firmware based CM is running (we did not get
+ 		 * control from the firmware) or this is pre-USB4 PC so
+-- 
+2.56.1
+

@@ -1,0 +1,27 @@
+From de850d797981f6ff936c2232095fda3759325084 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Thu, 24 Dec 2026 01:02:18 +0100
+Subject: [PATCH 336/337] platform: arm64: asus-glymur-ec: Select
+ ACPI_PLATFORM_PROFILE on Linux 7.4
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/platform/arm64/Kconfig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+index a217da46b41f..17a188ac1801 100644
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -42,7 +42,7 @@ config EC_ASUS_GLYMUR
+ 	depends on PM
+ 	select NEW_LEDS
+ 	select LEDS_CLASS
+-	select PLATFORM_PROFILE
++	select ACPI_PLATFORM_PROFILE
+ 	help
+ 	  Say M or Y here to enable the EC driver for the Qualcomm Snapdragon-
+ 	  based ASUS Zenbook A16 (UX3607OA) and similar machines. It provides
+-- 
+2.56.1
+

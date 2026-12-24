@@ -1,0 +1,155 @@
+From 5da374ccd968304c10e6656cd0f415dc71b04ff2 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:15:52 +0530
+Subject: [PATCH 300/337] media: qcom: av1e: Get the power domains and the OPP
+ table
+
+AV1E has two kinds of power domains. The AV1ECC core GDSC is switched
+by the driver at power on and off, so it is attached without a device
+link. The MMCX and MXC rails follow the device and get their
+performance state from the OPP table, together with the core, core-axi
+and core-apb clocks.
+
+Attach both at probe and add the OPP table. As for the clocks, nothing
+switches the GDSC or sets an OPP yet.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/av1e/Kconfig      |  2 +
+ drivers/media/platform/qcom/av1e/av1e_core.h  |  4 ++
+ drivers/media/platform/qcom/av1e/av1e_probe.c | 63 +++++++++++++++++++
+ 3 files changed, 69 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/av1e/Kconfig b/drivers/media/platform/qcom/av1e/Kconfig
+index 2ae23ba452bc..8eb2a4aca172 100644
+--- a/drivers/media/platform/qcom/av1e/Kconfig
++++ b/drivers/media/platform/qcom/av1e/Kconfig
+@@ -3,6 +3,8 @@ config VIDEO_QCOM_AV1E
+ 	tristate "Qualcomm AV1E V4L2 encoder driver"
+ 	depends on VIDEO_DEV
+ 	depends on ARCH_QCOM || COMPILE_TEST
++	depends on PM
++	select PM_OPP
+ 	help
+ 	  This is a V4L2 stateful memory-to-memory driver for the Qualcomm
+ 	  AV1E hardware AV1 video encoder found on Glymur SoCs. The driver
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+index 9c8d44b2b6a9..598b8d25be2d 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.h
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/reset.h>
+ 
++struct dev_pm_domain_list;
+ struct device;
+ 
+ /* Clocks, named in av1e_clk_names[] */
+@@ -25,6 +26,7 @@ struct device;
+  *	offsets are all relative to the wrapper.
+  * @clock_tbl/@clk_count: clocks named in av1e_clk_names[]
+  * @resets: block resets named in av1e_reset_names[]
++ * @pmdomain_tbl/@pd_dev: AV1ECC core GDSC, switched by hand.
+  */
+ struct av1e_core {
+ 	struct device *dev;
+@@ -34,6 +36,8 @@ struct av1e_core {
+ 	struct clk_bulk_data *clock_tbl;
+ 	u32 clk_count;
+ 	struct reset_control_bulk_data *resets;
++	struct dev_pm_domain_list *pmdomain_tbl;
++	struct device *pd_dev;
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/av1e/av1e_probe.c b/drivers/media/platform/qcom/av1e/av1e_probe.c
+index 6f6803dd2e1b..7c8277f6ec6d 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_probe.c
++++ b/drivers/media/platform/qcom/av1e/av1e_probe.c
+@@ -7,6 +7,8 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_opp.h>
+ #include <linux/reset.h>
+ 
+ #include "av1e_core.h"
+@@ -65,6 +67,63 @@ static int av1e_init_resets(struct av1e_core *core)
+ 						     core->resets);
+ }
+ 
++/* AV1ECC core GDSC, switched by hand */
++static const char * const av1e_pd_names[] = { "core" };
++
++/* Rails scaled through the OPP table */
++static const char * const av1e_opp_pd_names[] = { "mmcx", "mxc" };
++
++/* Clocks set from the OPP table */
++static const char * const av1e_opp_clk_names[] = {
++	"core",
++	"core-axi",
++	"core-apb",
++	NULL,
++};
++
++static int av1e_init_power_domains(struct av1e_core *core)
++{
++	struct dev_pm_domain_list *opp_pmdomain_tbl;
++	int ret;
++
++	struct dev_pm_domain_attach_data pd_data = {
++		.pd_names = av1e_pd_names,
++		.num_pd_names = ARRAY_SIZE(av1e_pd_names),
++		.pd_flags = PD_FLAG_NO_DEV_LINK,
++	};
++
++	struct dev_pm_domain_attach_data opp_pd_data = {
++		.pd_names = av1e_opp_pd_names,
++		.num_pd_names = ARRAY_SIZE(av1e_opp_pd_names),
++		.pd_flags = PD_FLAG_DEV_LINK_ON | PD_FLAG_REQUIRED_OPP,
++	};
++
++	struct dev_pm_opp_config opp_clk_data = {
++		.clk_names = av1e_opp_clk_names,
++		.config_clks = dev_pm_opp_config_clks_simple,
++	};
++
++	ret = devm_pm_domain_attach_list(core->dev, &pd_data, &core->pmdomain_tbl);
++	if (ret != ARRAY_SIZE(av1e_pd_names))
++		return ret < 0 ? ret : -ENODEV;
++
++	ret = devm_pm_domain_attach_list(core->dev, &opp_pd_data, &opp_pmdomain_tbl);
++	if (ret != ARRAY_SIZE(av1e_opp_pd_names))
++		return ret < 0 ? ret : -ENODEV;
++
++	ret = devm_pm_opp_set_config(core->dev, &opp_clk_data);
++	if (ret)
++		return ret;
++
++	ret = devm_pm_opp_of_add_table(core->dev);
++	if (ret)
++		return ret;
++
++	core->pd_dev = core->pmdomain_tbl->pd_devs[0];
++
++	return 0;
++}
++
+ /*
+  * Glymur DT splits the wrapper around the AV1ECC block at 0x20000:
+  * "top-noc", "ubwc-rd" and "ps".
+@@ -99,6 +158,10 @@ static int av1e_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = av1e_init_power_domains(core);
++	if (ret)
++		return ret;
++
+ 	ret = av1e_init_clocks(core);
+ 	if (ret)
+ 		return ret;
+-- 
+2.56.1
+

@@ -1,0 +1,61 @@
+From 912f9904e0a87caccdda556b9fbf67c46c0ad069 Mon Sep 17 00:00:00 2001
+From: Gopi Chandra Sekhar Reddy Kanala <gopi.kanala@oss.qualcomm.com>
+Date: Sun, 13 Dec 2026 13:25:09 +0530
+Subject: [PATCH 240/337] soundwire: qcom: use the current PM macros
+
+Switch from SET_RUNTIME_PM_OPS() to RUNTIME_PM_OPS() and pm_ptr(). The
+runtime PM callbacks are then always referenced, so they no longer need
+__maybe_unused, and the compiler still drops them when CONFIG_PM is
+disabled.
+
+No functional change.
+
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Signed-off-by: Gopi Chandra Sekhar Reddy Kanala <gopi.kanala@oss.qualcomm.com>
+---
+ drivers/soundwire/qcom.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 1db901f94102..fcf2bbaf35b0 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1809,7 +1809,7 @@ static void qcom_swrm_remove(struct platform_device *pdev)
+ 	clk_disable_unprepare(ctrl->hclk);
+ }
+ 
+-static int __maybe_unused swrm_runtime_resume(struct device *dev)
++static int swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	int ret;
+@@ -1877,7 +1877,7 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 	return 0;
+ }
+ 
+-static int __maybe_unused swrm_runtime_suspend(struct device *dev)
++static int swrm_runtime_suspend(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	int ret;
+@@ -1922,7 +1922,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops swrm_dev_pm_ops = {
+-	SET_RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
++	RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
+ };
+ 
+ static const struct of_device_id qcom_swrm_of_match[] = {
+@@ -1944,7 +1944,7 @@ static struct platform_driver qcom_swrm_driver = {
+ 	.driver = {
+ 		.name	= "qcom-soundwire",
+ 		.of_match_table = qcom_swrm_of_match,
+-		.pm = &swrm_dev_pm_ops,
++		.pm = pm_ptr(&swrm_dev_pm_ops),
+ 	}
+ };
+ module_platform_driver(qcom_swrm_driver);
+-- 
+2.56.1
+

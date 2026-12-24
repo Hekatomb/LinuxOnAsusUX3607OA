@@ -1,0 +1,38 @@
+From 8131a1e170c9222ada8c335a650f8af6a2cfd372 Mon Sep 17 00:00:00 2001
+From: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+Date: Tue, 24 Nov 2026 21:01:33 +0100
+Subject: [PATCH 271/337] soc: qcom: pmic_glink_altmode: Enable TBT/USB4
+ negotiation
+
+Now that USB4 is supported, stop identifying as an installer image and
+report the default OS type instead. Newer versions of the Glymur SoCCP
+firmware require this argument before they enable USB4 tunneling.
+
+[missing W's s-o-b]
+[konrad: commit message]
+
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+---
+ drivers/soc/qcom/pmic_glink_altmode.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/soc/qcom/pmic_glink_altmode.c b/drivers/soc/qcom/pmic_glink_altmode.c
+index eba66ba1b09b..50a03a729651 100644
+--- a/drivers/soc/qcom/pmic_glink_altmode.c
++++ b/drivers/soc/qcom/pmic_glink_altmode.c
+@@ -555,10 +555,9 @@ static void pmic_glink_altmode_enable_worker(struct work_struct *work)
+ 	u32 val = 0;
+ 	int ret;
+ 
+-	/* Set OS to installer for now to restrict USB4/TBT negotiation */
+ 	if (device_is_compatible(altmode->dev, "qcom,glymur-pmic-glink")) {
+-		val = FIELD_PREP(PAN_EN_VERSION, 1) |
+-		      FIELD_PREP(PAN_EN_OS_TYPE, PAN_EN_OS_INSTALLER);
++		val = FIELD_PREP(PAN_EN_VERSION, 0) |
++		      FIELD_PREP(PAN_EN_OS_TYPE, PAN_EN_OS_DEFAULT);
+ 	}
+ 
+ 	ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN, val);
+-- 
+2.56.1
+

@@ -1,0 +1,47 @@
+From 0a924805e508f5d66c62a98f1898dfdc36d4383a Mon Sep 17 00:00:00 2001
+From: Anup Vishwakarma <anup.vishwakarma@oss.qualcomm.com>
+Date: Mon, 21 Sep 2026 22:06:19 +0530
+Subject: [PATCH 134/337] remoteproc: qcom_q6v5_adsp: Fix 64-bit address
+ truncation in translation
+
+In adsp_da_to_va(), the offset calculation results are stored in a
+signed 32-bit integer (offset). On 64-bit architectures, this can
+truncate the 64-bit address arithmetic result if the subtraction exceeds
+2GB, causing erroneous bounds check failures or invalid pointer
+translations.
+
+Fix this by using an unsigned size_t offset and explicit comparison-based
+bounds checking. Check that the address is above the base before
+subtracting, and use the form (len > mem_size - offset) instead of
+(offset + len > mem_size) to avoid unsigned overflow.
+
+Signed-off-by: Anup Vishwakarma <anup.vishwakarma@oss.qualcomm.com>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Fixes: dc160e449122 ("remoteproc: qcom: Introduce Non-PAS ADSP PIL driver")
+---
+ drivers/remoteproc/qcom_q6v5_adsp.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/remoteproc/qcom_q6v5_adsp.c b/drivers/remoteproc/qcom_q6v5_adsp.c
+index 23fabf4ce84d..5f6ebf1be86b 100644
+--- a/drivers/remoteproc/qcom_q6v5_adsp.c
++++ b/drivers/remoteproc/qcom_q6v5_adsp.c
+@@ -486,10 +486,13 @@ static int adsp_stop(struct rproc *rproc)
+ static void *adsp_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem)
+ {
+ 	struct qcom_adsp *adsp = rproc->priv;
+-	int offset;
++	size_t offset;
++
++	if (da < adsp->mem_reloc)
++		return NULL;
+ 
+ 	offset = da - adsp->mem_reloc;
+-	if (offset < 0 || offset + len > adsp->mem_size)
++	if (offset > adsp->mem_size || len > adsp->mem_size - offset)
+ 		return NULL;
+ 
+ 	return (__force void *)adsp->mem_region + offset;
+-- 
+2.56.1
+

@@ -1,0 +1,124 @@
+From 82f8b7dafc108dee5ffa8242a7fa9edd8207e2f4 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 30 Nov 2026 21:24:27 +0100
+Subject: [PATCH 284/337] thunderbolt: qcom: Handle USB4 to USB3 fallback on
+ Glymur
+
+Send TYPEC_MODE_USB3 when GLINK reports USB3_ONLY after USB4.
+USB3 without repeated USB4 link retries. Keep ignoring generic USB
+notifications that also occur during successful USB4 entry.
+
+Tested on the ASUS Zenbook A16 UX3607OA with a HYPER USB4 enclosure.
+Falls back to USB3/UAS
+---
+ drivers/soc/qcom/pmic_glink_altmode.c |  9 +++++++++
+ drivers/thunderbolt/qcom.c            | 25 ++++++++++++++++++++-----
+ drivers/thunderbolt/qcom.h            |  1 +
+ 3 files changed, 30 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/soc/qcom/pmic_glink_altmode.c b/drivers/soc/qcom/pmic_glink_altmode.c
+index 50a03a729651..815ff3522d10 100644
+--- a/drivers/soc/qcom/pmic_glink_altmode.c
++++ b/drivers/soc/qcom/pmic_glink_altmode.c
+@@ -313,6 +313,15 @@ static void pmic_glink_altmode_enable_usb(struct pmic_glink_altmode *altmode,
+ {
+ 	int ret;
+ 
++	/* Report the explicit USB4 exit before the generic USB state. */
++	if (!port->state.alt && port->state.mode == TYPEC_MODE_USB4) {
++		struct typec_mux_state usb3 = { .mode = TYPEC_MODE_USB3 };
++
++		ret = typec_mux_set(port->typec_mux, &usb3);
++		if (ret)
++			dev_warn(altmode->dev, "USB4 to USB3 mux handoff failed: %d\n", ret);
++	}
++
+ 	port->state.alt = NULL;
+ 	port->state.data = NULL;
+ 	port->state.mode = TYPEC_STATE_USB;
+diff --git a/drivers/thunderbolt/qcom.c b/drivers/thunderbolt/qcom.c
+index b7cb5288d43a..415af3de10a9 100644
+--- a/drivers/thunderbolt/qcom.c
++++ b/drivers/thunderbolt/qcom.c
+@@ -1650,7 +1650,7 @@ static int qcusb4_exit_sleep(struct qcom_usb4 *qcusb4)
+ 	return 0;
+ }
+ 
+-static void qcusb4_link_to_idle(struct qcom_usb4 *qcusb4)
++static void qcusb4_link_to_idle(struct qcom_usb4 *qcusb4, bool usb3_handoff)
+ {
+ 	struct device *dev = qcusb4->nhi.dev;
+ 	struct tb *tb = dev_get_drvdata(dev);
+@@ -1662,9 +1662,11 @@ static void qcusb4_link_to_idle(struct qcom_usb4 *qcusb4)
+ 	if (!qcusb4->link_fw_gone) {
+ 		ret = qcusb4_fw_cmd_wait(qcusb4, FW_CMD_PHYS_DISCONNECT, 0,
+ 					 &qcusb4->disconnect_acked, 500);
+-		/* Carry on regardless, the PHY is about to be repurposed anyway */
+-		if (ret)
++		if (ret) {
+ 			dev_warn(dev, "Router firmware didn't ack cable disconnect: %d\n", ret);
++			if (usb3_handoff)
++				return;
++		}
+ 	}
+ 
+ 	/*
+@@ -1681,6 +1683,12 @@ static void qcusb4_link_to_idle(struct qcom_usb4 *qcusb4)
+ 
+ 	ret = qcusb4_enter_sleep(qcusb4);
+ 	if (ret) {
++		if (usb3_handoff) {
++			/* The cable is still present. Keep the PHY powered on failure. */
++			dev_warn(dev, "USB3 handoff: firmware sleep failed: %d\n", ret);
++			tb_domain_runtime_resume(tb);
++			goto out_fw_gone;
++		}
+ 		/*
+ 		 * Having been asked to wake back up mid-sleep, the FW won't go through another
+ 		 * sleep handshake, so retrying from here only ever times out again. With the cable
+@@ -1903,7 +1911,7 @@ static void qcusb4_reconcile_work(struct work_struct *work)
+ 			if (ret)
+ 				dev_err(dev, "Couldn't bring up the USB4 link: %d\n", ret);
+ 		} else if (qcusb4->current_state == QCUSB4_LINK && !req.usb4) {
+-			qcusb4_link_to_idle(qcusb4);
++			qcusb4_link_to_idle(qcusb4, req.usb3_handoff);
+ 		}
+ 	}
+ 
+@@ -1956,13 +1964,20 @@ static int qcom_usb4_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *
+ 
+ 		if (FIELD_GET(EUDO_CABLE_TYPE_MASK, usb4_data->eudo) == EUDO_CABLE_TYPE_RE_TIMER)
+ 			req.active_cable = true;
++	} else if (!state->alt && state->mode == TYPEC_MODE_USB3) {
++		if (!qcusb4->desired_state.usb4)
++			return 0;
++
++		req.usb4 = false;
++		req.usb3_handoff = true;
++		dev_info(qcusb4->nhi.dev, "USB4 to USB3 handoff requested\n");
+ 	} else if (state->mode == TYPEC_STATE_SAFE) {
+ 		/* SAFE may be transient, e.g. during DP altmode entry */
+ 		if (qcusb4->desired_state.orientation != TYPEC_ORIENTATION_NONE)
+ 			return 0;
+ 
+ 		/* The USB4 router still receives Type-C events even after it's disengaged */
+-		if (!qcusb4->desired_state.usb4)
++		if (!qcusb4->desired_state.usb4 && !qcusb4->desired_state.usb3_handoff)
+ 			return 0;
+ 
+ 		req.usb4 = false;
+diff --git a/drivers/thunderbolt/qcom.h b/drivers/thunderbolt/qcom.h
+index 0abbc64683c2..ba70c6394671 100644
+--- a/drivers/thunderbolt/qcom.h
++++ b/drivers/thunderbolt/qcom.h
+@@ -34,6 +34,7 @@ enum qcusb4_hw_state {
+ /* What the Type-C side last asked for, consumed by the reconcile work */
+ struct qcusb4_link_req {
+ 	bool usb4;
++	bool usb3_handoff;
+ 	enum typec_orientation orientation;
+ 	enum tbt_phy_submode phy_submode;
+ 	bool active_cable;
+-- 
+2.56.1
+

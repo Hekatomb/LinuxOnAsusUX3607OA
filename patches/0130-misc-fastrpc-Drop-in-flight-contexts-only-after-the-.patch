@@ -1,0 +1,304 @@
+From c3124de21ee05063e6d51a6222bc2486fff93592 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lo=C3=AFc=20Minier?= <loic.minier@oss.qualcomm.com>
+Date: Wed, 16 Dec 2026 21:53:36 +0100
+Subject: [PATCH 130/337] misc: fastrpc: Drop in-flight contexts only after the
+ DSP has shut down
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+fastrpc_rpmsg_remove() runs from rproc_stop_subdevices(), before
+rproc->ops->stop() powers the remote processor off, 250 to 300 ms
+earlier on a Glymur CRD. Since commit 5cb8f2410bee ("misc: fastrpc: drop
+the DSP-response reference on channel removal") for the pending
+contexts, and commit 28b1f55cba43 ("misc: fastrpc: fix context leak and
+hang on signal-interrupted invoke") for the interrupted ones,
+fastrpc_notify_users() drops their DSP-response reference at that point.
+This frees their buffers and maps, and unmaps them from the compute-cb
+IOMMU domains, while the DSP may still be using them.
+
+On recovery of a crashed ADSP with the FastRPC daemons attached, the
+DSP's late accesses then raise SMMU context faults on a compute-cb SID,
+and the ADSP reports a NoC error on its next start and stays offline:
+
+  arm-smmu 15000000.iommu: Unhandled context fault: fsr=0x402, iova=0xfff92680, fsynr=0x50013, cbfrsynra=0x1004, cb=31
+  [... 9 more on the same context bank ...]
+  remoteproc remoteproc1: stopped remote processor adsp
+  qcom_q6v5_pas 6800000.remoteproc: watchdog received: NOC_error.c:346:NOC ERROR DETECTED.
+  remoteproc remoteproc1: can't start rproc adsp: -110
+
+Take over the DSP-response reference of these contexts when the channel
+is removed, and drop it on QCOM_SSR_AFTER_SHUTDOWN, once the remote
+processor is down. The put_work_scheduled flag tells whether the
+response handler already scheduled the put of that reference: whichever
+of the handler and the removal sets it owns the reference, so a context
+cannot be freed while it waits.
+
+The subsystem restart (SSR) state is per remote processor and lives as
+long as the module, as the event comes after the channel and its context
+are gone. Its notifier is registered under the SSR name that
+qcom_rproc_ssr_name() finds for the channel. Without SSR events, e.g.
+without QCOM_RPROC_COMMON, the references are only dropped at module
+exit: leaking the in-flight contexts of a removed channel is better than
+freeing memory the DSP may write to.
+
+This depends on the compute-cb devices outliving the channel, as the
+deferred put frees memory allocated against them, so backports also need
+"misc: fastrpc: Keep compute-cb devices across channel removal".
+
+Fixes: 5cb8f2410bee ("misc: fastrpc: drop the DSP-response reference on channel removal")
+Fixes: 28b1f55cba43 ("misc: fastrpc: fix context leak and hang on signal-interrupted invoke")
+Closes: https://lore.kernel.org/all/axxy2eHhgMi4rvXo@tern/
+Cc: stable@vger.kernel.org
+Signed-off-by: Loïc Minier <loic.minier@oss.qualcomm.com>
+---
+ drivers/misc/Kconfig   |   1 +
+ drivers/misc/fastrpc.c | 157 ++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 156 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index c40e89cc5724..95ab9ba5eebc 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -269,6 +269,7 @@ config QCOM_FASTRPC
+ 	tristate "Qualcomm FastRPC"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+ 	depends on RPMSG
++	depends on QCOM_RPROC_COMMON || !QCOM_RPROC_COMMON
+ 	select DMA_SHARED_BUFFER
+ 	select QCOM_SCM
+ 	help
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index e5bacd1dafa7..265bb3c4276f 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -25,6 +25,7 @@
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <uapi/misc/fastrpc.h>
+ #include <linux/of_reserved_mem.h>
++#include <linux/remoteproc/qcom_rproc.h>
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
+ #include <linux/bitops.h>
+@@ -291,6 +292,8 @@ struct fastrpc_invoke_ctx {
+ 	atomic_t dsp_ref_pending;
+ 	struct kref refcount;
+ 	struct list_head node; /* list of ctxs */
++	/* in fastrpc_ssr.ctxs while the DSP-response put waits for shutdown */
++	struct list_head ssr_node;
+ 	struct completion work;
+ 	struct work_struct put_work;
+ 	struct fastrpc_msg msg;
+@@ -340,6 +343,8 @@ struct fastrpc_channel_ctx {
+ 	/* set when remoteproc has an IOMMU; use iommu_map instead of hyp_assign */
+ 	bool use_iommu_map;
+ 	bool remote_heap_acquired;
++	/* subsystem restart state of the remote processor, see fastrpc_ssr */
++	struct fastrpc_ssr *ssr;
+ 	u32 dsp_attributes[FASTRPC_MAX_DSP_ATTRIBUTES];
+ 	struct fastrpc_device *secure_fdevice;
+ 	struct fastrpc_device *fdevice;
+@@ -382,6 +387,30 @@ struct fastrpc_user {
+ 	struct kref refcount;
+ };
+ 
++/*
++ * A channel is removed from rproc_stop_subdevices(), before the remote
++ * processor is powered off, and the DSP may still access the buffers of the
++ * invocations it was handling. The DSP-response reference of these contexts,
++ * which frees and unmaps their buffers, is therefore only dropped once the
++ * remote processor is down, on QCOM_SSR_AFTER_SHUTDOWN.
++ *
++ * There is one instance per remote processor, named after its SSR name and
++ * kept for as long as the module is loaded, as that event comes after the
++ * channel and its context are gone.
++ */
++struct fastrpc_ssr {
++	struct list_head node;
++	const char *name;
++	struct notifier_block nb;
++	void *notifier;
++	/* Protects ctxs */
++	spinlock_t lock;
++	struct list_head ctxs;
++};
++
++static LIST_HEAD(fastrpc_ssr_list);
++static DEFINE_MUTEX(fastrpc_ssr_mutex);
++
+ /*
+  * Prepare the consolidated iova to send to DSP by prepending the SID
+  * to smmu PA at the appropriate position
+@@ -778,6 +807,7 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	INIT_LIST_HEAD(&ctx->node);
++	INIT_LIST_HEAD(&ctx->ssr_node);
+ 	ctx->fl = user;
+ 	ctx->nscalars = REMOTE_SCALARS_LENGTH(sc);
+ 	ctx->nbufs = REMOTE_SCALARS_INBUFS(sc) +
+@@ -2876,6 +2906,123 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
+ 	return err;
+ }
+ 
++/* Drop the DSP-response references held until the remote processor stopped */
++static void fastrpc_ssr_release(struct fastrpc_ssr *ssr)
++{
++	struct fastrpc_invoke_ctx *ctx, *n;
++	unsigned long flags;
++	unsigned int count = 0;
++	LIST_HEAD(ctxs);
++
++	spin_lock_irqsave(&ssr->lock, flags);
++	list_splice_init(&ssr->ctxs, &ctxs);
++	spin_unlock_irqrestore(&ssr->lock, flags);
++
++	list_for_each_entry_safe(ctx, n, &ctxs, ssr_node) {
++		list_del_init(&ctx->ssr_node);
++		fastrpc_context_put(ctx);
++		count++;
++	}
++
++	if (count)
++		pr_debug("fastrpc: %s: released %u in-flight contexts\n",
++			 ssr->name, count);
++}
++
++static int fastrpc_ssr_notify(struct notifier_block *nb, unsigned long event,
++			      void *data)
++{
++	struct fastrpc_ssr *ssr = container_of(nb, struct fastrpc_ssr, nb);
++
++	if (event == QCOM_SSR_AFTER_SHUTDOWN)
++		fastrpc_ssr_release(ssr);
++
++	return NOTIFY_OK;
++}
++
++/*
++ * The SSR state of the remote processor of channel @rpdev. Without SSR events
++ * for it, the state is only looked up by the channel @label and gets no
++ * notifier.
++ */
++static struct fastrpc_ssr *fastrpc_ssr_get(struct rpmsg_device *rpdev,
++					   const char *label)
++{
++	const char *ssr_name = qcom_rproc_ssr_name(&rpdev->dev);
++	const char *name = ssr_name ?: label;
++	struct fastrpc_ssr *ssr;
++	void *notifier;
++
++	guard(mutex)(&fastrpc_ssr_mutex);
++
++	list_for_each_entry(ssr, &fastrpc_ssr_list, node)
++		if (!strcmp(ssr->name, name))
++			return ssr;
++
++	ssr = kzalloc_obj(*ssr);
++	if (!ssr)
++		return NULL;
++
++	ssr->name = kstrdup_const(name, GFP_KERNEL);
++	if (!ssr->name) {
++		kfree(ssr);
++		return NULL;
++	}
++	spin_lock_init(&ssr->lock);
++	INIT_LIST_HEAD(&ssr->ctxs);
++	ssr->nb.notifier_call = fastrpc_ssr_notify;
++
++	/*
++	 * Without a notifier, the references are dropped at module exit: for
++	 * the in-flight contexts of a channel, a leak is better than freeing
++	 * memory the DSP may write to.
++	 */
++	notifier = ssr_name ? qcom_register_ssr_notifier(ssr->name, &ssr->nb) :
++			      ERR_PTR(-ENODEV);
++	if (IS_ERR(notifier))
++		dev_warn(&rpdev->dev,
++			 "no SSR notifier for %s (%pe), deferred releases wait for module exit\n",
++			 ssr->name, notifier);
++	else
++		ssr->notifier = notifier;
++
++	list_add_tail(&ssr->node, &fastrpc_ssr_list);
++
++	return ssr;
++}
++
++static void fastrpc_ssr_destroy_all(void)
++{
++	struct fastrpc_ssr *ssr, *n;
++
++	list_for_each_entry_safe(ssr, n, &fastrpc_ssr_list, node) {
++		if (ssr->notifier)
++			qcom_unregister_ssr_notifier(ssr->notifier, &ssr->nb);
++		fastrpc_ssr_release(ssr);
++		list_del(&ssr->node);
++		kfree_const(ssr->name);
++		kfree(ssr);
++	}
++}
++
++/*
++ * Called on channel removal, with the user lock held. The DSP will never
++ * answer @ctx, but may still access its buffers until it is shut down: take
++ * over the DSP-response reference, unless the response handler already
++ * scheduled its put, and drop it once the remote processor is down.
++ */
++static void fastrpc_context_put_after_shutdown(struct fastrpc_invoke_ctx *ctx)
++{
++	struct fastrpc_ssr *ssr = ctx->cctx->ssr;
++
++	if (!fastrpc_context_claim_dsp_ref(ctx))
++		return;
++
++	spin_lock(&ssr->lock);
++	list_add_tail(&ctx->ssr_node, &ssr->ctxs);
++	spin_unlock(&ssr->lock);
++}
++
+ static void fastrpc_notify_users(struct fastrpc_user *user)
+ {
+ 	struct fastrpc_invoke_ctx *ctx;
+@@ -2884,7 +3031,7 @@ static void fastrpc_notify_users(struct fastrpc_user *user)
+ 	list_for_each_entry(ctx, &user->pending, node) {
+ 		ctx->retval = -EPIPE;
+ 		complete(&ctx->work);
+-		fastrpc_context_schedule_put_work(ctx);
++		fastrpc_context_put_after_shutdown(ctx);
+ 	}
+ 	/*
+ 	 * Invoker ref for a parked context is released by fastrpc_user_free()
+@@ -2893,7 +3040,7 @@ static void fastrpc_notify_users(struct fastrpc_user *user)
+ 	list_for_each_entry(ctx, &user->interrupted, node) {
+ 		ctx->retval = -EPIPE;
+ 		complete(&ctx->work);
+-		fastrpc_context_schedule_put_work(ctx);
++		fastrpc_context_put_after_shutdown(ctx);
+ 	}
+ 	spin_unlock(&user->lock);
+ }
+@@ -2970,6 +3117,11 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	idr_init(&data->ctx_idr);
+ 	data->domain_id = domain_id;
+ 	data->rpdev = rpdev;
++	data->ssr = fastrpc_ssr_get(rpdev, domain);
++	if (!data->ssr) {
++		err = -ENOMEM;
++		goto err_free_data;
++	}
+ 	dev_set_drvdata(&rpdev->dev, data);
+ 
+ 	err = fastrpc_cb_devices_create(rpdev);
+@@ -3185,6 +3337,7 @@ module_init(fastrpc_init);
+ static void __exit fastrpc_exit(void)
+ {
+ 	unregister_rpmsg_driver(&fastrpc_driver);
++	fastrpc_ssr_destroy_all();
+ 	/* Exported dma-bufs and open fastrpc files pin the module, none is left */
+ 	device_for_each_child_reverse(&platform_bus, NULL, fastrpc_cb_device_destroy);
+ }
+-- 
+2.56.1
+

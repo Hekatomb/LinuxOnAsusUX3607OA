@@ -1,0 +1,88 @@
+From 291972abe125ad11f4f11881951d65b52c02b5ed Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 14 Dec 2026 04:12:32 +0100
+Subject: [PATCH 017/337] coresight: etm4x: Trace A14 TRCSTATR.IDLE timeouts
+
+Report the CPU and requested idle state at each timeout. Include
+the caller when enabling the trace unit to distinguish enable,
+resume and restore paths.
+
+Local A14 diagnostics.
+---
+ .../hwtracing/coresight/coresight-etm4x-core.c | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/hwtracing/coresight/coresight-etm4x-core.c b/drivers/hwtracing/coresight/coresight-etm4x-core.c
+index 726b0ec9cc2d..6c489cb569bf 100644
+--- a/drivers/hwtracing/coresight/coresight-etm4x-core.c
++++ b/drivers/hwtracing/coresight/coresight-etm4x-core.c
+@@ -439,7 +439,8 @@ static int etm4x_wait_status(struct csdev_access *csa, int pos, int val)
+ 	return coresight_timeout(csa, TRCSTATR, pos, val);
+ }
+ 
+-static int etm4_enable_trace_unit(struct etmv4_drvdata *drvdata)
++static int etm4_enable_trace_unit(struct etmv4_drvdata *drvdata,
++				  const char *caller)
+ {
+ 	struct coresight_device *csdev = drvdata->csdev;
+ 	struct device *etm_dev = &csdev->dev;
+@@ -477,7 +478,8 @@ static int etm4_enable_trace_unit(struct etmv4_drvdata *drvdata)
+ 	/* wait for TRCSTATR.IDLE to go back down to '0' */
+ 	if (etm4x_wait_status(csa, TRCSTATR_IDLE_BIT, 0)) {
+ 		dev_err(etm_dev,
+-			"timeout while waiting for Idle Trace Status\n");
++			"A14-ETE cpu=%u %s TRCSTATR.IDLE timeout want=0 from=%s\n",
++			(unsigned int)raw_smp_processor_id(), __func__, caller);
+ 		return -ETIME;
+ 	}
+ 
+@@ -531,7 +533,8 @@ static int etm4_enable_hw(struct etmv4_drvdata *drvdata)
+ 	/* wait for TRCSTATR.IDLE to go up */
+ 	if (etm4x_wait_status(csa, TRCSTATR_IDLE_BIT, 1))
+ 		dev_err(etm_dev,
+-			"timeout while waiting for Idle Trace Status\n");
++			"A14-ETE cpu=%u %s TRCSTATR.IDLE timeout want=1\n",
++			(unsigned int)raw_smp_processor_id(), __func__);
+ 	if (caps->nr_pe)
+ 		etm4x_relaxed_write32(csa, curr_config->pe_sel, TRCPROCSELR);
+ 	etm4x_relaxed_write32(csa, curr_config->cfg, TRCCONFIGR);
+@@ -609,7 +612,7 @@ static int etm4_enable_hw(struct etmv4_drvdata *drvdata)
+ 	}
+ 
+ 	if (!drvdata->paused)
+-		rc = etm4_enable_trace_unit(drvdata);
++		rc = etm4_enable_trace_unit(drvdata, __func__);
+ done:
+ 	etm4_cs_lock(drvdata, csa);
+ 
+@@ -1218,7 +1221,7 @@ static int etm4_resume_perf(struct coresight_device *csdev)
+ 		return -EINVAL;
+ 
+ 	etm4_cs_unlock(drvdata, csa);
+-	etm4_enable_trace_unit(drvdata);
++	etm4_enable_trace_unit(drvdata, __func__);
+ 	etm4_cs_lock(drvdata, csa);
+ 
+ 	drvdata->paused = false;
+@@ -2010,7 +2013,8 @@ static int etm4_cpu_save(struct coresight_device *csdev)
+ 	/* wait for TRCSTATR.IDLE to go up */
+ 	if (etm4x_wait_status(csa, TRCSTATR_IDLE_BIT, 1)) {
+ 		dev_err(etm_dev,
+-			"timeout while waiting for Idle Trace Status\n");
++			"A14-ETE cpu=%u %s TRCSTATR.IDLE timeout want=1\n",
++			(unsigned int)raw_smp_processor_id(), __func__);
+ 		etm4_os_unlock(drvdata);
+ 		ret = -EBUSY;
+ 		goto out;
+@@ -2124,7 +2128,7 @@ static void etm4_cpu_restore(struct coresight_device *csdev)
+ 	etm4_os_unlock(drvdata);
+ 
+ 	if (!drvdata->paused)
+-		etm4_enable_trace_unit(drvdata);
++		etm4_enable_trace_unit(drvdata, __func__);
+ 
+ 	etm4_cs_lock(drvdata, csa);
+ }
+-- 
+2.56.1
+

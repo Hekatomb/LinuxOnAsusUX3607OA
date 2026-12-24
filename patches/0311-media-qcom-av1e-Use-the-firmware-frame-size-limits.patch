@@ -1,0 +1,159 @@
+From 2c6042b2182f6ced9dda5cd52f66a6ad2edf7fe1 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:16:03 +0530
+Subject: [PATCH 311/337] media: qcom: av1e: Use the firmware frame size limits
+
+The codec caps report the smallest and largest frame the firmware
+encodes. Take them from HFI_PROP_CODEC_CAPS and use them to clamp the
+OUTPUT format and in VIDIOC_ENUM_FRAMESIZES. The firmware range narrows
+the driver range of 128 to 8192, rounded to even, and the driver range
+is kept when the firmware reports none or an empty one. The default
+format set at open is clamped as well.
+
+The caps the driver has no use for are only logged.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/av1e/av1e_core.h  |  4 ++
+ .../platform/qcom/av1e/av1e_hfi_packet.c      | 14 ++++++
+ drivers/media/platform/qcom/av1e/av1e_vidc.c  | 46 ++++++++++++++++---
+ 3 files changed, 57 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+index 77d7f45ef1cd..48eccf8f2abb 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.h
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -98,6 +98,10 @@ struct av1e_intf_ver {
+  */
+ struct av1e_codec_caps {
+ 	u32 codec;
++	u32 min_width;
++	u32 max_width;
++	u32 min_height;
++	u32 max_height;
+ };
+ 
+ /* struct av1e_vpu_info - VPU identification read at boot, kept for logging */
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+index d38c55fbe7c2..e7013f821038 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_packet.c
+@@ -177,5 +177,19 @@ int av1e_hfi_process_prop_caps_resp(struct av1e_core *core, struct av1e_hfi_pkt
+ 	}
+ 	caps->codec = payload[0];
+ 
++	caps->max_width = (payload[2] & 0xffff0000) >> 16;
++	caps->min_width = payload[2] & 0x0000ffff;
++	caps->max_height = (payload[3] & 0xffff0000) >> 16;
++	caps->min_height = payload[3] & 0x0000ffff;
++	dev_dbg(core->dev, "caps: fw width %u..%u height %u..%u\n",
++		caps->min_width, caps->max_width, caps->min_height, caps->max_height);
++
++	/* Not used by the driver, logged as reported (FW units, 64x64 blocks) */
++	dev_dbg(core->dev, "caps: color formats 0x%x mbs/frame %u mbs/sec %u secure %u\n",
++		payload[1], payload[4], payload[5], payload[6]);
++	dev_dbg(core->dev, "caps: bframes %u layers %u ltr %u ctb 0x%x profile 0x%x\n",
++		payload[10] & 0x07, payload[11], payload[12], payload[13],
++		(payload[14] & 0xffff0000) >> 16);
++
+ 	return 0;
+ }
+diff --git a/drivers/media/platform/qcom/av1e/av1e_vidc.c b/drivers/media/platform/qcom/av1e/av1e_vidc.c
+index 62c11391b6b2..27da10748afc 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_vidc.c
++++ b/drivers/media/platform/qcom/av1e/av1e_vidc.c
+@@ -65,6 +65,29 @@ static struct av1e_inst *av1e_file_to_inst(struct file *filp)
+ 	return av1e_fh_to_inst(file_to_v4l2_fh(filp));
+ }
+ 
++/*
++ * The firmware range narrows the driver one, a zero max means no limit. Both
++ * ends are even for NV12, an empty range falls back to the driver defaults.
++ */
++static void av1e_dim_range(u32 fw_min, u32 fw_max, u32 *min, u32 *max)
++{
++	*min = ALIGN(max_t(u32, fw_min, AV1E_DEF_MIN_DIM), 2);
++	*max = ALIGN_DOWN(min_t(u32, fw_max ?: AV1E_DEF_MAX_DIM, AV1E_DEF_MAX_DIM), 2);
++	if (*min > *max) {
++		*min = AV1E_DEF_MIN_DIM;
++		*max = AV1E_DEF_MAX_DIM;
++	}
++}
++
++static void av1e_dim_limits(struct av1e_core *core, u32 *min_w, u32 *max_w, u32 *min_h,
++			    u32 *max_h)
++{
++	const struct av1e_codec_caps *caps = &core->caps;
++
++	av1e_dim_range(caps->min_width, caps->max_width, min_w, max_w);
++	av1e_dim_range(caps->min_height, caps->max_height, min_h, max_h);
++}
++
+ /*
+  * Compute the OUTPUT layout for @width x @height with the firmware buffer
+  * requirements and the matching CAPTURE size.
+@@ -174,11 +197,13 @@ static int av1e_try_fmt_out(struct av1e_inst *inst, struct v4l2_format *f, u32 *
+ 			    u32 *height)
+ {
+ 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
++	u32 min_w, max_w, min_h, max_h;
+ 	int ret;
+ 
++	av1e_dim_limits(inst->core, &min_w, &max_w, &min_h, &max_h);
+ 	/* Clamp first, ALIGN() of a huge size wraps */
+-	*width = ALIGN(clamp(pix->width, AV1E_DEF_MIN_DIM, AV1E_DEF_MAX_DIM), 2);
+-	*height = ALIGN(clamp(pix->height, AV1E_DEF_MIN_DIM, AV1E_DEF_MAX_DIM), 2);
++	*width = ALIGN(clamp(pix->width, min_w, max_w), 2);
++	*height = ALIGN(clamp(pix->height, min_h, max_h), 2);
+ 
+ 	ret = av1e_calc_fmt(inst, *width, *height, pix, NULL);
+ 	if (ret)
+@@ -265,18 +290,22 @@ static int av1e_s_fmt_vid_cap(struct file *filp, void *fh, struct v4l2_format *f
+ 
+ static int av1e_enum_framesizes(struct file *filp, void *fh, struct v4l2_frmsizeenum *fsize)
+ {
++	struct av1e_inst *inst = av1e_file_to_inst(filp);
++	u32 min_w, max_w, min_h, max_h;
++
+ 	if (fsize->index)
+ 		return -EINVAL;
+ 
+ 	if (fsize->pixel_format != V4L2_PIX_FMT_NV12 && fsize->pixel_format != V4L2_PIX_FMT_AV1)
+ 		return -EINVAL;
+ 
++	av1e_dim_limits(inst->core, &min_w, &max_w, &min_h, &max_h);
+ 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+-	fsize->stepwise.min_width = AV1E_DEF_MIN_DIM;
+-	fsize->stepwise.max_width = AV1E_DEF_MAX_DIM;
++	fsize->stepwise.min_width = min_w;
++	fsize->stepwise.max_width = max_w;
+ 	fsize->stepwise.step_width = 2;
+-	fsize->stepwise.min_height = AV1E_DEF_MIN_DIM;
+-	fsize->stepwise.max_height = AV1E_DEF_MAX_DIM;
++	fsize->stepwise.min_height = min_h;
++	fsize->stepwise.max_height = max_h;
+ 	fsize->stepwise.step_height = 2;
+ 
+ 	return 0;
+@@ -285,6 +314,7 @@ static int av1e_enum_framesizes(struct file *filp, void *fh, struct v4l2_frmsize
+ static int av1e_open(struct file *filp)
+ {
+ 	struct av1e_core *core = video_drvdata(filp);
++	u32 min_w, max_w, min_h, max_h;
+ 	struct av1e_inst *inst;
+ 	int ret;
+ 
+@@ -303,7 +333,9 @@ static int av1e_open(struct file *filp)
+ 
+ 	v4l2_fh_init(&inst->fh, video_devdata(filp));
+ 
+-	ret = av1e_set_src_fmt(inst, AV1E_DEF_WIDTH, AV1E_DEF_HEIGHT);
++	av1e_dim_limits(core, &min_w, &max_w, &min_h, &max_h);
++	ret = av1e_set_src_fmt(inst, clamp(AV1E_DEF_WIDTH, min_w, max_w),
++			       clamp(AV1E_DEF_HEIGHT, min_h, max_h));
+ 	if (ret)
+ 		goto err_fh_exit;
+ 
+-- 
+2.56.1
+

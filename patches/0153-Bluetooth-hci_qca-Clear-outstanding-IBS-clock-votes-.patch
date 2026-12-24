@@ -1,0 +1,38 @@
+From 55fec83f944b0738dcb74f1ed0863e41fa695220 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Tue, 15 Dec 2026 07:08:41 +0100
+Subject: [PATCH 153/337] Bluetooth: hci_qca: Clear outstanding IBS clock votes
+ on power off
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/bluetooth/hci_qca.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index 271d8136eaef..faa12e03490c 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -2294,11 +2294,19 @@ static void qca_power_off(struct hci_uart *hu)
+ 	cancel_work_sync(&qca->ws_awake_rx);
+ 	timer_delete_sync(&qca->wake_retrans_timer);
+ 	timer_delete_sync(&qca->tx_idle_timer);
++	cancel_work_sync(&qca->ws_tx_vote_off);
++	cancel_work_sync(&qca->ws_rx_vote_off);
+ 
+ 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
+ 	qca_flush(hu);
+ 	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
+ 	qca->rx_ibs_state = HCI_IBS_RX_ASLEEP;
++
++	/* Release any outstanding clock votes when resetting IBS. */
++	if (qca->tx_vote)
++		serial_clock_vote(HCI_IBS_TX_VOTE_CLOCK_OFF, hu);
++	if (qca->rx_vote)
++		serial_clock_vote(HCI_IBS_RX_VOTE_CLOCK_OFF, hu);
+ 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+ 
+ 	/* Non-serdev device usually is powered by external power
+-- 
+2.56.1
+

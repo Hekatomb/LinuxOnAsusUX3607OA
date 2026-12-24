@@ -1,0 +1,251 @@
+From 35c83681300de57da33fef74cc2c7a67a8e85c20 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Mon, 23 Nov 2026 23:45:55 +0100
+Subject: [PATCH 175/337] Handle panic in wayland
+
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c | 115 +++++++++++++++++++---
+ drivers/gpu/drm/msm/msm_fb.c              |  38 +++++++
+ 2 files changed, 141 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index f29d8f9d9677..b3672f6e6751 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -1794,53 +1794,142 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
+ }
+ 
+ /*
+- * Panic paths may not take GEM locks or create CPU mappings.  For now,
+- * support only linear XRGB8888 scanout buffers already mapped by the
+- * driver (notably the fbdev/fbcon buffer).
++ * Experimental panic scanout for one full-screen RGB UBWC plane.
++ * V2a maps the GEM object during framebuffer preparation.  The RGB bitstream
++ * immediately follows the UBWC metadata, and is large enough for an XR24
++ * linear image on Glymur.  No allocations or GEM locks are used here.
++ *
++ * The panic lock prevents concurrent modesets, but a running GPU can still
++ * write to the backing store.  This remains best effort.
+  */
++static bool dpu_plane_panic_ubwc(struct drm_framebuffer *fb)
++{
++	return fb->format->format == DRM_FORMAT_ARGB2101010 &&
++	       fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
++	       fb->format->num_planes == 1;
++}
++
+ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
+ 				       struct drm_scanout_buffer *sb)
+ {
+ 	struct drm_plane_state *state = READ_ONCE(plane->state);
++	struct dpu_plane_state *pstate;
+ 	struct drm_framebuffer *fb;
+ 	struct drm_gem_object *bo;
++	const struct drm_format_info *panic_format;
++	u64 offset;
+ 	void *vaddr;
++	bool ubwc;
+ 
+ 	if (!state || !state->visible || !state->fb)
+ 		return -ENODEV;
+ 
+ 	fb = state->fb;
+-	if (fb->modifier != DRM_FORMAT_MOD_LINEAR ||
+-	    fb->format->format != DRM_FORMAT_XRGB8888 ||
+-	    fb->format->num_planes != 1)
++	ubwc = dpu_plane_panic_ubwc(fb);
++	if (!ubwc && (fb->modifier != DRM_FORMAT_MOD_LINEAR ||
++		      fb->format->format != DRM_FORMAT_XRGB8888 ||
++		      fb->format->num_planes != 1))
+ 		return -EOPNOTSUPP;
+ 
+ 	bo = msm_framebuffer_bo(fb, 0);
+ 	if (!bo || drm_gem_is_imported(bo))
+ 		return -ENODEV;
+ 
+-	/* The vmap must have been established before entering panic. */
++	/* The mapping must already exist.  Do not map or lock in panic. */
+ 	vaddr = READ_ONCE(to_msm_bo(bo)->vaddr);
+ 	if (!vaddr)
+ 		return -ENODEV;
+ 
+-	/* Reject framebuffers whose visible pixels exceed their GEM object. */
++	offset = fb->offsets[0];
++	if (ubwc) {
++		pstate = to_dpu_plane_state(state);
++		if (!state->crtc || !state->crtc->state ||
++		    !state->crtc->state->active ||
++		    state->rotation != DRM_MODE_ROTATE_0 ||
++		    !pstate->pipe[0].sspp ||
++		    pstate->pipe[0].multirect_index != DPU_SSPP_RECT_SOLO ||
++		    drm_rect_width(&pstate->pipe_cfg[1].src_rect) ||
++		    !pstate->layout.plane_size[2] ||
++		    !msm_framebuffer_iova(fb, 0) ||
++		    pstate->layout.plane_addr[0] !=
++			msm_framebuffer_iova(fb, 0) + pstate->layout.plane_size[2])
++			return -EOPNOTSUPP;
++
++		/* The RGB bitstream is after the metadata at plane_size[2]. */
++		offset += pstate->layout.plane_size[2];
++	}
++
+ 	if (!fb->height ||
+ 	    (u64)fb->pitches[0] < (u64)fb->width * 4 ||
+-	    fb->offsets[0] > bo->size ||
++	    offset > bo->size ||
+ 	    (u64)fb->pitches[0] * (fb->height - 1) +
+-		(u64)fb->width * 4 > bo->size - fb->offsets[0])
++		(u64)fb->width * 4 > bo->size - offset)
++		return -EINVAL;
++
++	panic_format = drm_format_info(DRM_FORMAT_XRGB8888);
++	if (!panic_format)
+ 		return -EINVAL;
+ 
+-	sb->format = fb->format;
++	sb->format = panic_format;
+ 	sb->width = fb->width;
+ 	sb->height = fb->height;
+ 	sb->pitch[0] = fb->pitches[0];
+-	iosys_map_set_vaddr(&sb->map[0], (u8 *)vaddr + fb->offsets[0]);
++	iosys_map_set_vaddr(&sb->map[0], (u8 *)vaddr + offset);
+ 
+ 	return 0;
+ }
+ 
++/* Called by the DRM panic helper *after* writing the linear XR24 picture. */
++static void dpu_plane_panic_flush(struct drm_plane *plane)
++{
++	struct drm_plane_state *state = READ_ONCE(plane->state);
++	struct msm_drm_private *priv = plane->dev->dev_private;
++	struct dpu_plane_state *pstate;
++	struct dpu_crtc_state *cstate;
++	struct dpu_sw_pipe *pipe;
++	struct dpu_hw_ctl *ctl;
++	struct dpu_hw_fmt_layout layout = {};
++	const struct msm_format *fmt;
++
++	if (!state || !state->fb || !dpu_plane_panic_ubwc(state->fb) ||
++	    !state->crtc || !state->crtc->state)
++		return;
++
++	pstate = to_dpu_plane_state(state);
++	cstate = to_dpu_crtc_state(state->crtc->state);
++	if (!cstate->num_mixers || !cstate->mixers[0].lm_ctl)
++		return;
++
++	pipe = &pstate->pipe[0];
++	if (!pipe->sspp || !pipe->sspp->ops.setup_format ||
++	    !pipe->sspp->ops.setup_sourceaddress)
++		return;
++
++	fmt = mdp_get_format(priv->kms, DRM_FORMAT_XRGB8888,
++			     DRM_FORMAT_MOD_LINEAR);
++	if (!fmt)
++		return;
++
++	ctl = cstate->mixers[0].lm_ctl;
++	if (!ctl->ops.clear_pending_flush ||
++	    !ctl->ops.update_pending_flush_sspp || !ctl->ops.trigger_flush)
++		return;
++
++	/* Keep the already programmed UBWC pixel-data IOVA and stride. */
++	layout.plane_addr[0] = pstate->layout.plane_addr[0];
++	layout.plane_pitch[0] = state->fb->pitches[0];
++
++	/* Complete CPU writes before switching the DPU's interpretation. */
++	wmb();
++	pipe->sspp->ops.setup_sourceaddress(pipe, &layout);
++	pipe->sspp->ops.setup_format(pipe, fmt, 0);
++
++	/* Flush the SSPP without sleeping or an atomic DRM commit. */
++	ctl->ops.clear_pending_flush(ctl);
++	ctl->ops.update_pending_flush_sspp(ctl, pipe->sspp->idx);
++	ctl->ops.trigger_flush(ctl);
++}
++
+ static const struct drm_plane_funcs dpu_plane_funcs = {
+ 		.update_plane = drm_atomic_helper_update_plane,
+ 		.disable_plane = drm_atomic_helper_disable_plane,
+@@ -1856,6 +1945,7 @@ static const struct drm_plane_helper_funcs dpu_plane_helper_funcs = {
+ 		.prepare_fb = dpu_plane_prepare_fb,
+ 		.cleanup_fb = dpu_plane_cleanup_fb,
+ 		.get_scanout_buffer = dpu_plane_get_scanout_buffer,
++		.panic_flush = dpu_plane_panic_flush,
+ 		.atomic_check = dpu_plane_atomic_check,
+ 		.atomic_update = dpu_plane_atomic_update,
+ };
+@@ -1864,6 +1954,7 @@ static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
+ 	.prepare_fb = dpu_plane_prepare_fb,
+ 	.cleanup_fb = dpu_plane_cleanup_fb,
+ 	.get_scanout_buffer = dpu_plane_get_scanout_buffer,
++	.panic_flush = dpu_plane_panic_flush,
+ 	.atomic_check = dpu_plane_atomic_check,
+ 	.atomic_update = dpu_plane_atomic_update,
+ };
+diff --git a/drivers/gpu/drm/msm/msm_fb.c b/drivers/gpu/drm/msm/msm_fb.c
+index 5ae8ce3bc370..22d0ff90d5f7 100644
+--- a/drivers/gpu/drm/msm/msm_fb.c
++++ b/drivers/gpu/drm/msm/msm_fb.c
+@@ -27,6 +27,8 @@ struct msm_framebuffer {
+ 
+ 	/* Framebuffer per-plane address, if pinned, else zero: */
+ 	uint64_t iova[DRM_FORMAT_MAX_PLANES];
++	/* Optional pre-panic CPU mapping, held while this FB is prepared. */
++	bool panic_vmap;
+ 	unsigned int prepare_count;
+ };
+ #define to_msm_framebuffer(x) container_of(x, struct msm_framebuffer, base)
+@@ -116,6 +118,36 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
+ 
+ 		memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
+ 		msm_fb->prepare_count--;
++	} else if (IS_ENABLED(CONFIG_DRM_PANIC) &&
++		   n == 1 &&
++		   fb->format->format == DRM_FORMAT_ARGB2101010 &&
++		   fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
++		   !drm_gem_is_imported(fb->obj[0]) &&
++		   fb->offsets[0] <= fb->obj[0]->size &&
++		   fb->pitches[0] >= (u64)fb->width * 4 &&
++		   (u64)fb->pitches[0] * fb->height <=
++			fb->obj[0]->size - fb->offsets[0]) {
++		/*
++		 * V2a experiment: KWin's compressed AR30 scanout may later
++		 * be repurposed for a linear XR24 panic image.  Establish the
++		 * CPU mapping now, while sleeping and allocation are allowed.
++		 * This is an extra GEM vmap reference, not another framebuffer.
++		 *
++		 * This step does NOT change the scanout format or panic path.
++		 * Failure must never prevent normal display operation.
++		 */
++		void *vaddr = msm_gem_get_vaddr(fb->obj[0]);
++
++		if (IS_ERR(vaddr)) {
++			dev_warn_ratelimited(fb->dev->dev,
++				"DRM panic AR30/UBWC premap failed: %ld\n",
++				PTR_ERR(vaddr));
++		} else {
++			msm_fb->panic_vmap = true;
++			dev_info_once(fb->dev->dev,
++				"DRM panic AR30/UBWC premap active (FB %u)\n",
++				fb->base.id);
++		}
+ 	}
+ 
+ out:
+@@ -139,6 +171,12 @@ void msm_framebuffer_unpin(struct drm_framebuffer *fb)
+ 	if (--msm_fb->prepare_count)
+ 		goto out;
+ 
++	/* Drop only the vmap reference acquired by this framebuffer. */
++	if (msm_fb->panic_vmap) {
++		msm_gem_put_vaddr(fb->obj[0]);
++		msm_fb->panic_vmap = false;
++	}
++
+ 	memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
+ 
+ 	for (i = 0; i < n; i++) {
+-- 
+2.56.1
+

@@ -1,0 +1,25 @@
+From 0e1359b7b18354e08e2bad07b6bde162713b55ce Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Wed, 23 Dec 2026 20:11:04 +0100
+Subject: [PATCH 337/337] qcom glymur workaround: Keep clock alive for UEFI
+ variable writing
+
+---
+ drivers/clk/qcom/gcc-glymur.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/clk/qcom/gcc-glymur.c b/drivers/clk/qcom/gcc-glymur.c
+index 37b84d42e608..eb54bbe52197 100644
+--- a/drivers/clk/qcom/gcc-glymur.c
++++ b/drivers/clk/qcom/gcc-glymur.c
+@@ -5163,6 +5163,7 @@ static struct clk_branch gcc_qupv3_oob_m_ahb_clk = {
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(const struct clk_init_data) {
+ 			.name = "gcc_qupv3_oob_m_ahb_clk",
++			.flags = CLK_IGNORE_UNUSED,
+ 			.ops = &clk_branch2_ops,
+ 		},
+ 	},
+-- 
+2.56.1
+

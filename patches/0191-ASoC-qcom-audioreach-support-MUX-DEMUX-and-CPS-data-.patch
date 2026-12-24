@@ -1,0 +1,48 @@
+From cca566e9f512ef818df1c63f2ecbedec36cfc070 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Tue, 22 Sep 2026 16:32:57 +0200
+Subject: [PATCH 191/337] ASoC: qcom: audioreach: support MUX/DEMUX and CPS
+ data router
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+(cherry picked from commit c0b845086812b9ec4e008e969fc0de010b02b85e)
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 6 ++++++
+ sound/soc/qcom/qdsp6/audioreach.h | 2 ++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index b682a6a7ee95..8f1789fa0680 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -1522,6 +1522,12 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 	case MODULE_ID_MFC:
+ 		rc = audioreach_mfc_set_media_format(graph, module, cfg);
+ 		break;
++	case MODULE_ID_MUX_DEMUX:
++		rc = audioreach_set_module_config(graph, module, cfg);
++		break;
++	case MODULE_ID_CPS_DATA_ROUTER:
++		rc = audioreach_module_enable(graph, module, true);
++		break;
+ 	case MODULE_ID_GAPLESS:
+ 		rc = audioreach_gapless_set_media_format(graph, module, cfg);
+ 		break;
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index 587f14ce71d2..918a8ab376a6 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -33,8 +33,10 @@ struct q6apm_graph;
+ #define MODULE_ID_MP3_DECODE		0x0700103B
+ #define MODULE_ID_GAPLESS		0x0700104D
+ #define MODULE_ID_DISPLAY_PORT_SINK	0x07001069
++#define MODULE_ID_MUX_DEMUX		0x07001098
+ #define MODULE_ID_SPEAKER_PROTECTION	0x070010E2
+ #define MODULE_ID_SPEAKER_PROTECTION_VI	0x070010E3
++#define MODULE_ID_CPS_DATA_ROUTER	0x070010E4
+ #define MODULE_ID_OPUS_DEC		0x07001174
+ #define MODULE_ID_AUDIO_IF_SINK		0x0700117C
+ #define MODULE_ID_AUDIO_IF_SOURCE	0x0700117D
+-- 
+2.56.1
+

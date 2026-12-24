@@ -1,0 +1,399 @@
+From aa317f1b13c6788484aab5facda2a5672df1dbab Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:15:58 +0530
+Subject: [PATCH 306/337] media: qcom: av1e: Allocate the HFI queues
+
+The host and the firmware talk through three HFI queues in shared
+memory: a command queue from the host and a message and a debug queue
+from the firmware. A queue table in front of them describes each queue
+to the firmware, and a buffer behind them receives the subsystem failure
+reason (SFR) text when the firmware crashes.
+
+Allocate all of it as one DMA buffer at first open and free it at
+remove. The queue table is filled in and the SFR buffer cleared each
+time before the VPU boots, as the firmware is given their addresses at
+boot. The queue sizes and the SFR size are fixed in the driver, the
+firmware reads the size of each queue from its header.
+
+The firmware is not given the queues yet; that happens when the VPU is
+booted in the next patch.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/av1e/Makefile     |   1 +
+ drivers/media/platform/qcom/av1e/av1e_core.c  |  23 +++-
+ drivers/media/platform/qcom/av1e/av1e_core.h  |  47 +++++++
+ .../platform/qcom/av1e/av1e_hfi_defines.h     |  61 +++++++++
+ .../media/platform/qcom/av1e/av1e_hfi_queue.c | 120 ++++++++++++++++++
+ .../media/platform/qcom/av1e/av1e_hfi_queue.h |  15 +++
+ 6 files changed, 265 insertions(+), 2 deletions(-)
+ create mode 100644 drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+ create mode 100644 drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
+ create mode 100644 drivers/media/platform/qcom/av1e/av1e_hfi_queue.h
+
+diff --git a/drivers/media/platform/qcom/av1e/Makefile b/drivers/media/platform/qcom/av1e/Makefile
+index d3d5745e5ddb..c5d04945dcc7 100644
+--- a/drivers/media/platform/qcom/av1e/Makefile
++++ b/drivers/media/platform/qcom/av1e/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ qcom-av1e-y += av1e_core.o \
+              av1e_firmware.o \
++             av1e_hfi_queue.o \
+              av1e_probe.o \
+              av1e_resources.o \
+              av1e_session.o \
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.c b/drivers/media/platform/qcom/av1e/av1e_core.c
+index c8824edab082..637211428946 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.c
++++ b/drivers/media/platform/qcom/av1e/av1e_core.c
+@@ -14,6 +14,7 @@
+ 
+ #include "av1e_core.h"
+ #include "av1e_firmware.h"
++#include "av1e_hfi_queue.h"
+ #include "av1e_vpu_common.h"
+ 
+ static int av1e_core_vpu_init(struct av1e_core *core, const struct firmware *fw)
+@@ -32,6 +33,17 @@ static void av1e_core_vpu_deinit(struct av1e_core *core)
+ 		dev_err(core->dev, "PIL unload failed %d\n", ret);
+ }
+ 
++/*
++ * HFI queues are initialised before the VPU is booted since INIT_VPU hands
++ * the queue table and SFR addresses to the firmware.
++ */
++static int av1e_core_hwl_start(struct av1e_core *core, const struct firmware *fw)
++{
++	av1e_hfi_queues_init(core);
++
++	return av1e_core_vpu_init(core, fw);
++}
++
+ static int av1e_core_power_on(struct av1e_core *core)
+ {
+ 	int ret;
+@@ -82,11 +94,15 @@ int av1e_core_init(struct av1e_core *core)
+ 		goto exit;
+ 	}
+ 
+-	ret = av1e_core_power_on(core);
++	ret = av1e_hfi_queues_allocate(core);
+ 	if (ret)
+ 		goto exit;
+ 
+-	ret = av1e_core_vpu_init(core, fw);
++	ret = av1e_core_power_on(core);
++	if (ret)
++		goto err_queue_deallocate;
++
++	ret = av1e_core_hwl_start(core, fw);
+ 	if (ret)
+ 		goto err_power_off;
+ 
+@@ -100,6 +116,8 @@ int av1e_core_init(struct av1e_core *core)
+ 
+ err_power_off:
+ 	av1e_core_power_off(core);
++err_queue_deallocate:
++	av1e_hfi_queues_deallocate(core);
+ exit:
+ 	release_firmware(fw);
+ 	mutex_unlock(&core->lock);
+@@ -118,6 +136,7 @@ void av1e_core_deinit(struct av1e_core *core)
+ 	if (core->state != AV1E_CORE_DEINIT) {
+ 		av1e_core_vpu_deinit(core);
+ 		av1e_core_power_off(core);
++		av1e_hfi_queues_deallocate(core);
+ 		core->state = AV1E_CORE_DEINIT;
+ 	}
+ 	mutex_unlock(&core->lock);
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+index 626c06565b33..5d4935894a43 100644
+--- a/drivers/media/platform/qcom/av1e/av1e_core.h
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -11,6 +11,8 @@
+ #include <linux/reset.h>
+ #include <media/v4l2-device.h>
+ 
++#include "av1e_hfi_defines.h"
++
+ struct dev_pm_domain_list;
+ struct device;
+ struct icc_bulk_data;
+@@ -23,6 +25,50 @@ enum av1e_core_state {
+ 	AV1E_CORE_INIT,
+ };
+ 
++/*
++ * One HFI queue: header, firmware address, kernel mapping and the size the
++ * host allocated. The firmware can write the shared header, so the indexes
++ * are bounded by q_size, not by qheader_q_size.
++ */
++struct av1e_iface_q_info {
++	struct av1e_hfi_queue_header *qhdr;
++	u32 engine_addr;
++	u8 *kva;
++	u32 q_size;
++};
++
++/* A buffer in the HFI allocation, after the queues */
++struct av1e_hfi_buf {
++	u32 buffer_size;
++	u32 engine_addr;
++	u8 *kva;
++};
++
++/* Layout of the HFI allocation */
++struct av1e_hfi_queue_info {
++	u32 sfr_offset;
++	u32 num_queues;
++	u32 qtable_size;
++	u32 sfr_buffer_size;
++	u32 max_pkt_size_per_cmd;
++	u32 max_dma_queue_entries;
++};
++
++/*
++ * struct av1e_hfi_data - HFI state
++ *
++ * @alloc_kva/@alloc_daddr/@alloc_size: one DMA buffer, laid out as drawn in
++ *	av1e_hfi_queue.c.
++ */
++struct av1e_hfi_data {
++	struct av1e_hfi_queue_info queue_info;
++	void *alloc_kva;
++	dma_addr_t alloc_daddr;
++	size_t alloc_size;
++	struct av1e_iface_q_info queue[AV1E_IFACEQ_NUMQ];
++	struct av1e_hfi_buf sfr_buffer;
++};
++
+ /* struct av1e_vpu_info - VPU identification read at boot, kept for logging */
+ struct av1e_vpu_info {
+ 	u32 hw_version;
+@@ -98,6 +144,7 @@ struct av1e_core {
+ 	enum av1e_core_state state;
+ 	bool removed;
+ 	bool powered;
++	struct av1e_hfi_data hfi;
+ 	struct av1e_vpu_info vpu_info;
+ };
+ 
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+new file mode 100644
+index 000000000000..b9be449b1366
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_defines.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++/*
++ * AV1E HFI (host firmware interface) definitions.
++ *
++ * These are the firmware interface: every value and structure layout must
++ * stay bit-exact with the firmware. Names follow the firmware interface
++ * definitions; structures get an av1e_ prefix.
++ */
++
++#ifndef __AV1E_HFI_DEFINES_H__
++#define __AV1E_HFI_DEFINES_H__
++
++#include <linux/types.h>
++
++/* Queue indexes in the queue table */
++#define AV1E_IFACEQ_NUMQ				3
++#define AV1E_IFACEQ_CMDQ				0
++#define AV1E_IFACEQ_MSGQ				1
++#define AV1E_IFACEQ_DBGQ				2
++
++/* Queue directions */
++#define AV1E_IFACEQ_HOST_TO_ENGINE			0
++#define AV1E_IFACEQ_ENGINE_TO_HOST			1
++
++#define AV1E_HFI_MAX_PKT_SIZE_PER_CMD			0x4000
++
++/* Queue table header */
++struct av1e_hfi_queue_table_header {
++	u32 qtable_version;
++	u32 qtable_size;
++	u32 qtable_num_queues;
++	u32 reserved[5];
++};
++
++/* Queue header */
++struct av1e_hfi_queue_header {
++	u32 qheader_version;
++	u32 qheader_size;
++	u32 qheader_qstart_addr;
++	u32 qheader_q_size;
++	u32 qheader_q_type;
++	u32 reserved0[3];
++	u32 qheader_read_idx;
++	u32 reserved1[3];
++	u32 qheader_write_idx;
++	u32 reserved2[3];
++	u32 qheader_tx_req;
++	u32 reserved3[3];
++	u32 qheader_rx_req;
++	u32 reserved4[3];
++};
++
++/* Queue table size: table header and one header per queue */
++#define AV1E_IFACEQ_TABLE_SIZE	(sizeof(struct av1e_hfi_queue_table_header) + \
++				 sizeof(struct av1e_hfi_queue_header) * AV1E_IFACEQ_NUMQ)
++
++#endif
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
+new file mode 100644
+index 000000000000..dc2c8a4216c0
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.c
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++/*
++ * HFI queue transport: CmdQ (host to FW), MsgQ and DbgQ (FW to host).
++ *
++ * Memory layout (single DMA allocation):
++ *
++ *   +--------------------+ alloc_daddr
++ *   | queue table header |
++ *   | 3 x queue header   |  qtable_size = AV1E_IFACEQ_TABLE_SIZE
++ *   +--------------------+
++ *   | CmdQ               |  max_pkt_size_per_cmd * max_dma_queue_entries
++ *   | MsgQ               |
++ *   | DbgQ               |
++ *   +--------------------+ alloc_daddr + sfr_offset
++ *   | SFR                |  sfr_buffer_size
++ *   +--------------------+
++ *
++ * Read/write indexes are byte offsets from the start of each queue.
++ */
++
++#include <linux/dma-mapping.h>
++
++#include "av1e_core.h"
++#include "av1e_hfi_queue.h"
++
++#define AV1E_SFR_BUFFER_SIZE			0x1000
++
++/*
++ * The queue depth is set by the host: the firmware reads the size of each
++ * queue from its queue header. 8 entries of the largest packet take 128 KiB
++ * per queue.
++ */
++#define AV1E_MAX_DMA_QUEUE_ENTRIES		8
++
++int av1e_hfi_queues_allocate(struct av1e_core *core)
++{
++	struct av1e_hfi_queue_info *qinfo = &core->hfi.queue_info;
++	struct av1e_hfi_data *hfi = &core->hfi;
++
++	qinfo->num_queues = AV1E_IFACEQ_NUMQ;
++	qinfo->max_pkt_size_per_cmd = AV1E_HFI_MAX_PKT_SIZE_PER_CMD;
++	qinfo->max_dma_queue_entries = AV1E_MAX_DMA_QUEUE_ENTRIES;
++	qinfo->sfr_buffer_size = AV1E_SFR_BUFFER_SIZE;
++	qinfo->qtable_size = AV1E_IFACEQ_TABLE_SIZE;
++	qinfo->sfr_offset = qinfo->qtable_size +
++			    qinfo->max_pkt_size_per_cmd * qinfo->max_dma_queue_entries *
++			    qinfo->num_queues;
++
++	hfi->alloc_size = qinfo->sfr_offset + qinfo->sfr_buffer_size;
++
++	/*
++	 * The firmware is given the queue table and SFR addresses through
++	 * INIT_QTABLE_BASE/INIT_SFR_BASE, so any 32 bit IOVA works.
++	 */
++	hfi->alloc_kva = dma_alloc_attrs(core->dev, hfi->alloc_size, &hfi->alloc_daddr,
++					 GFP_KERNEL, DMA_ATTR_WRITE_COMBINE);
++	if (!hfi->alloc_kva)
++		return -ENOMEM;
++
++	return 0;
++}
++
++void av1e_hfi_queues_init(struct av1e_core *core)
++{
++	struct av1e_hfi_queue_info *qinfo = &core->hfi.queue_info;
++	struct av1e_hfi_data *hfi = &core->hfi;
++	struct av1e_hfi_queue_table_header *qtbl_hdr;
++	struct av1e_iface_q_info *q;
++	u32 q_size, offset, i;
++
++	q_size = qinfo->max_pkt_size_per_cmd * qinfo->max_dma_queue_entries;
++
++	/* Version 0, empty queues, CmdQ type HOST_TO_ENGINE: only the rest is set below */
++	memset(hfi->alloc_kva, 0, hfi->alloc_size);
++
++	qtbl_hdr = hfi->alloc_kva;
++	qtbl_hdr->qtable_size = qinfo->qtable_size;
++	qtbl_hdr->qtable_num_queues = qinfo->num_queues;
++
++	for (i = 0; i < qinfo->num_queues; i++) {
++		q = &hfi->queue[i];
++		offset = qinfo->qtable_size + i * q_size;
++
++		q->engine_addr = hfi->alloc_daddr + offset;
++		q->kva = hfi->alloc_kva + offset;
++		q->qhdr = hfi->alloc_kva + sizeof(*qtbl_hdr) + i * sizeof(*q->qhdr);
++		q->q_size = q_size;
++
++		q->qhdr->qheader_size = sizeof(*q->qhdr);
++		q->qhdr->qheader_qstart_addr = q->engine_addr;
++		q->qhdr->qheader_q_size = q_size;
++		q->qhdr->qheader_rx_req = 1;
++	}
++
++	hfi->queue[AV1E_IFACEQ_MSGQ].qhdr->qheader_q_type = AV1E_IFACEQ_ENGINE_TO_HOST;
++	hfi->queue[AV1E_IFACEQ_DBGQ].qhdr->qheader_q_type = AV1E_IFACEQ_ENGINE_TO_HOST;
++
++	/* The first u32 of the SFR is the buffer size */
++	hfi->sfr_buffer.engine_addr = hfi->alloc_daddr + qinfo->sfr_offset;
++	hfi->sfr_buffer.buffer_size = qinfo->sfr_buffer_size;
++	hfi->sfr_buffer.kva = hfi->alloc_kva + qinfo->sfr_offset;
++	*(u32 *)hfi->sfr_buffer.kva = qinfo->sfr_buffer_size;
++
++	/* Queue headers must be visible before the address is given to the VPU */
++	wmb();
++}
++
++void av1e_hfi_queues_deallocate(struct av1e_core *core)
++{
++	struct av1e_hfi_data *hfi = &core->hfi;
++
++	if (hfi->alloc_kva)
++		dma_free_attrs(core->dev, hfi->alloc_size, hfi->alloc_kva,
++			       hfi->alloc_daddr, DMA_ATTR_WRITE_COMBINE);
++	hfi->alloc_kva = NULL;
++}
+diff --git a/drivers/media/platform/qcom/av1e/av1e_hfi_queue.h b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.h
+new file mode 100644
+index 000000000000..6ecdc09eb102
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/av1e_hfi_queue.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#ifndef __AV1E_HFI_QUEUE_H__
++#define __AV1E_HFI_QUEUE_H__
++
++struct av1e_core;
++
++int av1e_hfi_queues_allocate(struct av1e_core *core);
++void av1e_hfi_queues_init(struct av1e_core *core);
++void av1e_hfi_queues_deallocate(struct av1e_core *core);
++
++#endif
+-- 
+2.56.1
+

@@ -1,0 +1,194 @@
+From 22fe555b3fa6a8c16bac86756f5f74a8eeeeaef1 Mon Sep 17 00:00:00 2001
+From: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+Date: Fri, 18 Dec 2026 00:15:50 +0530
+Subject: [PATCH 298/337] media: qcom: av1e: Add the AV1E platform driver
+
+AV1E is the AV1 encode accelerator of Qualcomm Glymur: a Chips&Media
+Wave6 VPU in a Qualcomm wrapper, with its own clock controller, GDSC and
+firmware. The firmware is loaded and authenticated by the secure world
+and is driven over a host interface (HFI) of its own.
+
+This is the first patch of the driver. It adds the Kconfig symbol and a
+platform driver for qcom,glymur-av1e that maps the three register
+regions of the binding: "top-noc" (wrapper, top level and NoC
+registers), "ubwc-rd" (UBWC read client) and "ps" (Wave6 core). All
+register offsets used later are relative to the wrapper.
+
+The remaining resources, the V4L2 device, the firmware and the encoder
+follow in the next patches.
+
+Signed-off-by: Dipayaan Roy <dipayaan.roy@oss.qualcomm.com>
+---
+ drivers/media/platform/qcom/Kconfig           |  1 +
+ drivers/media/platform/qcom/Makefile          |  1 +
+ drivers/media/platform/qcom/av1e/Kconfig      | 13 ++++
+ drivers/media/platform/qcom/av1e/Makefile     |  4 ++
+ drivers/media/platform/qcom/av1e/av1e_core.h  | 26 +++++++
+ drivers/media/platform/qcom/av1e/av1e_probe.c | 69 +++++++++++++++++++
+ 6 files changed, 114 insertions(+)
+ create mode 100644 drivers/media/platform/qcom/av1e/Kconfig
+ create mode 100644 drivers/media/platform/qcom/av1e/Makefile
+ create mode 100644 drivers/media/platform/qcom/av1e/av1e_core.h
+ create mode 100644 drivers/media/platform/qcom/av1e/av1e_probe.c
+
+diff --git a/drivers/media/platform/qcom/Kconfig b/drivers/media/platform/qcom/Kconfig
+index 4f4d3a68e6e5..c834aa12e226 100644
+--- a/drivers/media/platform/qcom/Kconfig
++++ b/drivers/media/platform/qcom/Kconfig
+@@ -2,6 +2,7 @@
+ 
+ comment "Qualcomm media platform drivers"
+ 
++source "drivers/media/platform/qcom/av1e/Kconfig"
+ source "drivers/media/platform/qcom/camss/Kconfig"
+ source "drivers/media/platform/qcom/iris/Kconfig"
+ source "drivers/media/platform/qcom/venus/Kconfig"
+diff --git a/drivers/media/platform/qcom/Makefile b/drivers/media/platform/qcom/Makefile
+index ea2221a202c0..f5835ae5cf26 100644
+--- a/drivers/media/platform/qcom/Makefile
++++ b/drivers/media/platform/qcom/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++obj-y += av1e/
+ obj-y += camss/
+ obj-y += iris/
+ obj-y += venus/
+diff --git a/drivers/media/platform/qcom/av1e/Kconfig b/drivers/media/platform/qcom/av1e/Kconfig
+new file mode 100644
+index 000000000000..2ae23ba452bc
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/Kconfig
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config VIDEO_QCOM_AV1E
++	tristate "Qualcomm AV1E V4L2 encoder driver"
++	depends on VIDEO_DEV
++	depends on ARCH_QCOM || COMPILE_TEST
++	help
++	  This is a V4L2 stateful memory-to-memory driver for the Qualcomm
++	  AV1E hardware AV1 video encoder found on Glymur SoCs. The driver
++	  translates V4L2 requests into the HFI protocol of the encoder
++	  firmware.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called qcom-av1e.
+diff --git a/drivers/media/platform/qcom/av1e/Makefile b/drivers/media/platform/qcom/av1e/Makefile
+new file mode 100644
+index 000000000000..bc25d6a705c2
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++qcom-av1e-y += av1e_probe.o
++
++obj-$(CONFIG_VIDEO_QCOM_AV1E) += qcom-av1e.o
+diff --git a/drivers/media/platform/qcom/av1e/av1e_core.h b/drivers/media/platform/qcom/av1e/av1e_core.h
+new file mode 100644
+index 000000000000..a19088a09a2f
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/av1e_core.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#ifndef __AV1E_CORE_H__
++#define __AV1E_CORE_H__
++
++struct device;
++
++/*
++ * struct av1e_core - AV1E core
++ *
++ * @reg_base: wrapper TOP + NOC registers (DT "top-noc", wrapper offset 0)
++ * @ubwc_base: UBWC_RD block (DT "ubwc-rd", wrapper offset 0x40000)
++ * @ps_base: Wave6 PS block (DT "ps", wrapper offset 0x100000). The register
++ *	offsets are all relative to the wrapper.
++ */
++struct av1e_core {
++	struct device *dev;
++	void __iomem *reg_base;
++	void __iomem *ubwc_base;
++	void __iomem *ps_base;
++};
++
++#endif
+diff --git a/drivers/media/platform/qcom/av1e/av1e_probe.c b/drivers/media/platform/qcom/av1e/av1e_probe.c
+new file mode 100644
+index 000000000000..b1cf075431fe
+--- /dev/null
++++ b/drivers/media/platform/qcom/av1e/av1e_probe.c
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#include "av1e_core.h"
++
++/*
++ * Glymur DT splits the wrapper around the AV1ECC block at 0x20000:
++ * "top-noc", "ubwc-rd" and "ps".
++ */
++static int av1e_map_registers(struct platform_device *pdev, struct av1e_core *core)
++{
++	core->reg_base = devm_platform_ioremap_resource_byname(pdev, "top-noc");
++	if (IS_ERR(core->reg_base))
++		return PTR_ERR(core->reg_base);
++
++	core->ubwc_base = devm_platform_ioremap_resource_byname(pdev, "ubwc-rd");
++	if (IS_ERR(core->ubwc_base))
++		return PTR_ERR(core->ubwc_base);
++
++	core->ps_base = devm_platform_ioremap_resource_byname(pdev, "ps");
++
++	return PTR_ERR_OR_ZERO(core->ps_base);
++}
++
++static int av1e_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct av1e_core *core;
++	int ret;
++
++	core = devm_kzalloc(dev, sizeof(*core), GFP_KERNEL);
++	if (!core)
++		return -ENOMEM;
++	core->dev = dev;
++
++	ret = av1e_map_registers(pdev, core);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, core);
++
++	return 0;
++}
++
++static const struct of_device_id av1e_dt_match[] = {
++	{
++		.compatible = "qcom,glymur-av1e",
++	},
++	{ },
++};
++MODULE_DEVICE_TABLE(of, av1e_dt_match);
++
++static struct platform_driver qcom_av1e_driver = {
++	.probe = av1e_probe,
++	.driver = {
++		.name = "qcom-av1e",
++		.of_match_table = av1e_dt_match,
++	},
++};
++
++module_platform_driver(qcom_av1e_driver);
++MODULE_DESCRIPTION("Qualcomm AV1 encoder driver");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+

@@ -1,0 +1,67 @@
+From d9d861f9107ba4330e154bdf20dca219fde45bc7 Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Fri, 11 Dec 2026 23:55:11 +0100
+Subject: [PATCH 123/337] misc: fastrpc: Fix context initialization and
+ publication ordering
+
+Defensive measure
+---
+ drivers/misc/fastrpc.c | 32 ++++++++++++++++++--------------
+ 1 file changed, 18 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 0930532fabb6..f3ac90b851cc 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -815,30 +815,34 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
+ 	ctx->cctx = cctx;
+ 	init_completion(&ctx->work);
+ 	INIT_WORK(&ctx->put_work, fastrpc_context_put_wq);
+-
+-	spin_lock(&user->lock);
+-	list_add_tail(&ctx->node, &user->pending);
+-	spin_unlock(&user->lock);
++	kref_init(&ctx->refcount);
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
++	if (!cctx->rpdev) {
++		ret = -EPIPE;
++		goto err_unlock;
++	}
++
+ 	ret = idr_alloc_cyclic(&cctx->ctx_idr, ctx, 1,
+ 			       FASTRPC_CTX_MAX, GFP_ATOMIC);
+-	if (ret < 0) {
+-		spin_unlock_irqrestore(&cctx->lock, flags);
+-		goto err_idr;
+-	}
++	if (ret < 0)
++		goto err_unlock;
++
+ 	ctx->ctxid = FIELD_PREP(FASTRPC_CTXID_MASK, ret) |
+ 		     FIELD_PREP(FASTRPC_CTXID_SEQ_MASK,
+ 				(u64)atomic_inc_return(&cctx->ctx_seq));
+-	spin_unlock_irqrestore(&cctx->lock, flags);
+-
+-	kref_init(&ctx->refcount);
+ 
+-	return ctx;
+-err_idr:
++	/* Publish the initialized context before channel removal can see it. */
+ 	spin_lock(&user->lock);
+-	list_del(&ctx->node);
++	list_add_tail(&ctx->node, &user->pending);
+ 	spin_unlock(&user->lock);
++
++	spin_unlock_irqrestore(&cctx->lock, flags);
++
++	return ctx;
++
++err_unlock:
++	spin_unlock_irqrestore(&cctx->lock, flags);
+ 	fastrpc_user_put(user);
+ 	fastrpc_channel_ctx_put(cctx);
+ 	kfree(ctx->maps);
+-- 
+2.56.1
+

@@ -1,0 +1,147 @@
+From e1a0711eb9d62f370e266dd08518570221dd64ae Mon Sep 17 00:00:00 2001
+From: Troels Vognbjerg <hekatombe@gmail.com>
+Date: Wed, 9 Dec 2026 14:20:33 +0100
+Subject: [PATCH 074/337] PCI: Allow bandwidth control without bandwidth
+ notifications
+
+Signed-off-by: Troels Vognbjerg <hekatombe@gmail.com>
+---
+ drivers/pci/pcie/bwctrl.c  | 36 +++++++++++++++++++++++-------------
+ drivers/pci/pcie/portdrv.c | 26 ++++++++++++++++++++++----
+ 2 files changed, 45 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/pci/pcie/bwctrl.c b/drivers/pci/pcie/bwctrl.c
+index 3b1122461ffd..0c2b36f2f8f0 100644
+--- a/drivers/pci/pcie/bwctrl.c
++++ b/drivers/pci/pcie/bwctrl.c
+@@ -246,17 +246,22 @@ static int pcie_bwnotif_probe(struct pcie_device *srv)
+ 	scoped_guard(rwsem_write, &pcie_bwctrl_setspeed_rwsem) {
+ 		port->link_bwctrl = data;
+ 
+-		ret = request_irq(srv->irq, pcie_bwnotif_irq,
+-				  IRQF_SHARED, "PCIe bwctrl", srv);
+-		if (ret) {
+-			port->link_bwctrl = NULL;
+-			return ret;
++		if (srv->irq >= 0) {
++			ret = request_irq(srv->irq, pcie_bwnotif_irq,
++					  IRQF_SHARED, "PCIe bwctrl", srv);
++			if (ret) {
++				port->link_bwctrl = NULL;
++				return ret;
++			}
++
++			pcie_bwnotif_enable(srv);
+ 		}
+-
+-		pcie_bwnotif_enable(srv);
+ 	}
+ 
+-	pci_dbg(port, "enabled with IRQ %d\n", srv->irq);
++	if (srv->irq >= 0)
++		pci_dbg(port, "enabled with IRQ %d\n", srv->irq);
++	else
++		pci_dbg(port, "enabled without bandwidth notifications\n");
+ 
+ 	/* Don't fail on errors. Don't leave IS_ERR() "pointer" into ->cdev */
+ 	port->link_bwctrl->cdev = pcie_cooling_device_register(port);
+@@ -273,9 +278,10 @@ static void pcie_bwnotif_remove(struct pcie_device *srv)
+ 	pcie_cooling_device_unregister(data->cdev);
+ 
+ 	scoped_guard(rwsem_write, &pcie_bwctrl_setspeed_rwsem) {
+-		pcie_bwnotif_disable(srv->port);
+-
+-		free_irq(srv->irq, srv);
++		if (srv->irq >= 0) {
++			pcie_bwnotif_disable(srv->port);
++			free_irq(srv->irq, srv);
++		}
+ 
+ 		srv->port->link_bwctrl = NULL;
+ 	}
+@@ -283,13 +289,17 @@ static void pcie_bwnotif_remove(struct pcie_device *srv)
+ 
+ static int pcie_bwnotif_suspend(struct pcie_device *srv)
+ {
+-	pcie_bwnotif_disable(srv->port);
++	if (srv->irq >= 0)
++		pcie_bwnotif_disable(srv->port);
++
+ 	return 0;
+ }
+ 
+ static int pcie_bwnotif_resume(struct pcie_device *srv)
+ {
+-	pcie_bwnotif_enable(srv);
++	if (srv->irq >= 0)
++		pcie_bwnotif_enable(srv);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/pci/pcie/portdrv.c b/drivers/pci/pcie/portdrv.c
+index 32fc623dd410..3f14e36cfb13 100644
+--- a/drivers/pci/pcie/portdrv.c
++++ b/drivers/pci/pcie/portdrv.c
+@@ -181,6 +181,10 @@ static int pcie_init_service_irqs(struct pci_dev *dev, int *irqs, int mask)
+ 	for (i = 0; i < PCIE_PORT_DEVICE_MAXSERVICES; i++)
+ 		irqs[i] = -1;
+ 
++	/* No port services require interrupts. */
++	if (!mask)
++		return 0;
++
+ 	/*
+ 	 * If we support PME but can't use MSI/MSI-X for it, we have to
+ 	 * fall back to INTx or other interrupts, e.g., a system shared
+@@ -273,7 +277,8 @@ static int get_port_device_capability(struct pci_dev *dev)
+ 		u32 linkcap;
+ 
+ 		pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &linkcap);
+-		if (linkcap & PCI_EXP_LNKCAP_LBNC &&
++		if ((linkcap & PCI_EXP_LNKCAP_LBNC ||
++			IS_ENABLED(CONFIG_PCIE_THERMAL)) &&
+ 		    hweight8(dev->supported_speeds) > 1)
+ 			services |= PCIE_PORT_SERVICE_BWCTRL;
+ 	}
+@@ -331,7 +336,7 @@ static int pcie_device_init(struct pci_dev *pdev, int service, int irq)
+ static int pcie_port_device_register(struct pci_dev *dev)
+ {
+ 	int irqs[PCIE_PORT_DEVICE_MAXSERVICES];
+-	int status, capabilities, i;
++	int status, capabilities, irq_mask, i;
+ 
+ 	/* Enable PCI Express port device */
+ 	status = pci_enable_device(dev);
+@@ -351,13 +356,26 @@ static int pcie_port_device_register(struct pci_dev *dev)
+ 	 * that can be used in the absence of irqs.  Allow them to determine
+ 	 * if that is to be used.
+ 	 */
+-	status = pcie_init_service_irqs(dev, irqs, capabilities);
++	irq_mask = capabilities;
++
++	if (capabilities & PCIE_PORT_SERVICE_BWCTRL) {
++		u32 linkcap;
++
++		pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &linkcap);
++		if (!(linkcap & PCI_EXP_LNKCAP_LBNC))
++			irq_mask &= ~PCIE_PORT_SERVICE_BWCTRL;
++	}
++
++	status = pcie_init_service_irqs(dev, irqs, irq_mask);
+ 	if (status) {
+-		capabilities &= PCIE_PORT_SERVICE_HP;
++		capabilities &= PCIE_PORT_SERVICE_HP | ~irq_mask;
+ 		if (!capabilities)
+ 			goto out;
+ 	}
+ 
++	if (!(irq_mask & PCIE_PORT_SERVICE_BWCTRL))
++		irqs[PCIE_PORT_SERVICE_BWCTRL_SHIFT] = -1;
++
+ 	/* Allocate child services if any */
+ 	for (i = 0; i < PCIE_PORT_DEVICE_MAXSERVICES; i++) {
+ 		int service = 1 << i;
+-- 
+2.56.1
+
